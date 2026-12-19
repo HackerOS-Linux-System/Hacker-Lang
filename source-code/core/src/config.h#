@@ -1,0 +1,113 @@
+using "2026"
+;; core_config — konfiguracja Hacker Lang w ~/.config/hackeros/hacker-lang/config.hk
+;; (port core/src/config.rs) + aktywne środowiska.
+use "std -> env" from "osenv"
+use "std -> strings" from "str"
+mod core_sys
+mod core_hk
+
+pub fn config_path() -> string is
+    let x: string = osenv::get("XDG_CONFIG_HOME")
+    if x != "" is return x + "/hackeros/hacker-lang/config.hk" end
+    return core_sys::home() + "/.config/hackeros/hacker-lang/config.hk"
+end
+
+pub fn base_dir() -> string is
+    return core_sys::home() + "/.hackeros/hacker-lang"
+end
+
+pub fn envs_base_dir() -> string is
+    return base_dir() + "/envs"
+end
+
+pub fn global_libs_dir() -> string is
+    let b: string = osenv::get("BIT_HOME")
+    if b != "" is return b end
+    return core_sys::home() + "/.hackeros/libs"
+end
+
+pub fn default_config() -> core_hk::Hk is
+    let h: core_hk::Hk = core_hk::hk_new()
+    let base: string = base_dir()
+    core_hk::hk_set(h, "env", "active", "")
+    core_hk::hk_set(h, "env", "active_path", "")
+    core_hk::hk_set(h, "paths", "libs", base + "/libs")
+    core_hk::hk_set(h, "paths", "cache", base + "/cache")
+    core_hk::hk_set(h, "paths", "meta", base + "/meta")
+    core_hk::hk_set(h, "paths", "envs", base + "/envs")
+    core_hk::hk_set(h, "runtime", "default_gen", "2")
+    core_hk::hk_set(h, "runtime", "jit", "false")
+    core_hk::hk_set(h, "extern", "python", "python3")
+    core_hk::hk_set(h, "extern", "java", "java")
+    core_hk::hk_set(h, "extern", "shell", "bash")
+    return h
+end
+
+pub fn load_config() -> core_hk::Hk is
+    let d: core_hk::Hk = default_config()
+    let user: core_hk::Hk = core_hk::hk_load(config_path())
+    let mut i: int = 0
+    while i < user.keys.len() is
+        let k: string = user.keys[i]
+        let p: int = k.index_of("\x1f")
+        if p > 0 is
+            core_hk::hk_set(d, str::slice(k, 0, p), str::slice(k, p + 1, k.len()), user.vals[i])
+        end
+        i += 1
+    end
+    return d
+end
+
+pub fn save_config(h: core_hk::Hk) -> bool is
+    return core_hk::hk_save(h, config_path())
+end
+
+fn nz(s: string, d: string) -> string is
+    if s == "" is return d end
+    return s
+end
+
+pub fn python_cmd(h: core_hk::Hk) -> string is return nz(core_hk::hk_get(h, "extern", "python"), "python3") end
+pub fn java_cmd(h: core_hk::Hk) -> string is return nz(core_hk::hk_get(h, "extern", "java"), "java") end
+pub fn shell_cmd(h: core_hk::Hk) -> string is return nz(core_hk::hk_get(h, "extern", "shell"), "bash") end
+
+;; "" = brak aktywnego środowiska
+pub fn active_env_name(h: core_hk::Hk) -> string is
+    let n: string = core_hk::hk_get(h, "env", "active")
+    if n == "global" is return "" end
+    return n
+end
+
+pub fn active_env_path(h: core_hk::Hk) -> string is
+    return core_hk::hk_get(h, "env", "active_path")
+end
+
+pub fn effective_libs_dir(h: core_hk::Hk) -> string is
+    let p: string = active_env_path(h)
+    if p != "" is return p + "/libs" end
+    let l: string = core_hk::hk_get(h, "paths", "libs")
+    if l != "" is return l end
+    return global_libs_dir()
+end
+
+pub fn effective_lock_path(h: core_hk::Hk) -> string is
+    let p: string = active_env_path(h)
+    if p != "" is return p + "/bit.lock" end
+    let d: string = osenv::get("BIT_DIR")
+    if d != "" is return d + "/bit.lock" end
+    return core_sys::home() + "/.hackeros/bit/bit.lock"
+end
+
+pub fn set_active_env(name: string, path: string) -> bool is
+    let h: core_hk::Hk = load_config()
+    core_hk::hk_set(h, "env", "active", name)
+    core_hk::hk_set(h, "env", "active_path", path)
+    return save_config(h)
+end
+
+pub fn clear_active_env() -> bool is
+    let h: core_hk::Hk = load_config()
+    core_hk::hk_set(h, "env", "active", "")
+    core_hk::hk_set(h, "env", "active_path", "")
+    return save_config(h)
+end
