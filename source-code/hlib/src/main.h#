@@ -1,0 +1,251 @@
+using "2026"
+;; core_hlib — JEDYNE miejsce w Hacker Lang, które dotyka archiwów .hlib.
+;; Cała obsługa formatu (otwarcie, weryfikacja ścisła, ekstrakcja, budowa, podpisy,
+;; wyszukiwanie) pochodzi z biblioteki `hlib` z bit.io (hlib API) — tu są tylko cienkie
+;; opakowania dla Hacker Lang; nic z formatu nie jest implementowane lokalnie.
+use "std -> strings" from "str"
+use "std -> option" from "option"
+use "std -> env" from "osenv"
+use "std -> fs" from "fs"
+use "bit -> hlib" from "hlib"
+mod core_sys
+
+pub let LANG_HL: string = "hackerlang"
+
+;; znajdź archiwum wg spec §8 (hlibs/ w górę od cwd, ~/.hackeros, /usr/lib/HackerOS...)
+pub fn find_path(name: string, version: string, start_dir: string) -> string is
+    return find_path_lang(name, version, LANG_HL, start_dir)
+end
+
+;; wyszukiwanie archiwum dowolnego języka (np. "hackerscript" dla bindingów cranelift)
+pub fn find_path_lang(name: string, version: string, language: string, start_dir: string) -> string is
+    let r = hlib::find(name, version, language, start_dir)
+    match r is
+        option::Result::Ok(p) => return p
+        option::Result::Err(_) => write_no_op()
+    end
+    ;; bez konkretnej wersji: najnowsze `<name>-<wersja>.hlib` z katalogów wyszukiwania hlib
+    let mut best: string = ""
+    let mut best_name: string = ""
+    for d in hlib::search_dirs(language, start_dir, name) is
+        if fs::is_dir(d) is
+            for n in fs::list_dir(d) is
+                let base: string = core_sys::basename(n)
+                if base.starts_with(name + "-") && base.ends_with(".hlib") && base > best_name is
+                    best_name = base
+                    best = core_sys::path_join(d, base)
+                end
+            end
+        end
+    end
+    return best
+end
+
+pub fn search_dirs(name: string, start_dir: string) -> [string] is
+    return hlib::search_dirs(LANG_HL, start_dir, name)
+end
+
+struct Loaded is
+    pub ok: bool
+    pub error: string
+    pub paths: [string]
+    pub manifest_json: string
+    pub signed: bool
+    pub trusted: bool
+end
+
+fn fail(msg: string) -> Loaded is
+    return Loaded { ok: false, error: msg, paths: [], manifest_json: "", signed: false, trusted: false }
+end
+
+;; otwórz + `check_strict` (zaufanie tylko przez klucz podany przez wywołującego — SECURITY.md)
+;; zwraca listę wpisów archiwum; `trusted_key` = "" gdy brak klucza.
+pub fn open_verified(path: string, trusted_key: string) -> Loaded is
+    let ar = hlib::open(path)
+    match ar is
+        option::Result::Err(e) => return fail("nie mozna otworzyc .hlib (" + path + "): " + hlib::error_text(e))
+        option::Result::Ok(a) => is
+            let rep = hlib::check_strict(a, trusted_key)
+            match rep is
+                option::Result::Err(e2) => return fail(".hlib nie przeszedl weryfikacji: " + hlib::error_text(e2))
+                option::Result::Ok(r) => is
+                    if !r.ok is
+                        return fail(".hlib nie przeszedl weryfikacji: " + str::join(r.problems, "; "))
+                    end
+                    return Loaded { ok: true, error: "", paths: hlib::entry_paths(a), manifest_json: manifest_text(path), signed: r.signed, trusted: r.trusted }
+                end
+            end
+        end
+    end
+    return fail("nieznany blad hlib")
+end
+
+pub fn manifest_text(path: string) -> string is
+    let m = hlib::read_manifest_json(path)
+    match m is
+        option::Result::Ok(s) => return s
+        option::Result::Err(_) => return ""
+    end
+    return ""
+end
+
+;; wypakuj jeden wpis do `dest` (po weryfikacji); "" = ok, inaczej opis błędu
+pub fn extract_entry(path: string, entry: string, dest: string) -> string is
+    let ar = hlib::open(path)
+    match ar is
+        option::Result::Err(e) => return hlib::error_text(e)
+        option::Result::Ok(a) => is
+            let r = hlib::extract_entry(a, entry, dest)
+            match r is
+                option::Result::Err(e2) => return hlib::error_text(e2)
+                option::Result::Ok(_) => return ""
+            end
+        end
+    end
+    return "nieznany blad"
+end
+
+;; bajty wpisu jako tekst (np. `ast/<n>.hl`)
+pub fn entry_text(path: string, entry: string) -> string is
+    let ar = hlib::open(path)
+    match ar is
+        option::Result::Err(_) => return ""
+        option::Result::Ok(a) => is
+            if !hlib::has_entry(a, entry) is return "" end
+            let b = hlib::entry_bytes(a, entry)
+            match b is
+                option::Result::Ok(buf) => return hlib::buf_to_str(buf)
+                option::Result::Err(_) => return ""
+            end
+        end
+    end
+    return ""
+end
+
+pub fn sha256_of_file(path: string) -> string is
+    let r = hlib::read_file(path)
+    match r is
+        option::Result::Ok(b) => return hlib::sha256_hex(b)
+        option::Result::Err(_) => return ""
+    end
+    return ""
+end
+
+;; zbuduj archiwum Hacker Lang: źródło .hl jako artefakt `ast` (+ opcjonalny bytecode .hlbc),
+;; deterministycznie, opcjonalnie podpisane kluczem Ed25519 (hex)
+pub fn build_archive(name: string, version: string, source: string, bytecode: string, out_path: string, signing_key_hex: string) -> string is
+    let b = hlib::builder_new(name, version, LANG_HL)
+    match b is
+        option::Result::Err(e) => return hlib::error_text(e)
+        option::Result::Ok(bld) => is
+            let r1 = hlib::add_ast(bld, hlib::buf_from_str(source))
+            match r1 is
+                option::Result::Err(e1) => return hlib::error_text(e1)
+                option::Result::Ok(_) => write_no_op()
+            end
+            if bytecode != "" is
+                let r2 = hlib::add_bytecode(bld, hlib::buf_from_str(bytecode))
+                match r2 is
+                    option::Result::Err(e2) => return hlib::error_text(e2)
+                    option::Result::Ok(_) => write_no_op()
+                end
+            end
+            let fin = hlib::finish(bld, out_path, signing_key_hex)
+            match fin is
+                option::Result::Err(e3) => return hlib::error_text(e3)
+                option::Result::Ok(_) => return ""
+            end
+        end
+    end
+    return "nieznany blad"
+end
+
+fn write_no_op() is
+end
+
+pub fn keygen() -> [string] is
+    let kp = hlib::generate_keypair()
+    return [kp.signing_hex, kp.verifying_hex]
+end
+
+pub fn api_version() -> string is
+    return hlib::version()
+end
+
+;; ── rozszerzenia używane przez `hl hlib ...` ─────────────────────────────────
+struct ManifestInfo is
+    pub name: string
+    pub version: string
+    pub language: string
+    pub language_version: string
+    pub description: string
+    pub authors: [string]
+    pub created_at: string
+    pub signed: bool
+    pub artifacts: [[string]]     ;; [path, kind, target, size]
+    pub deps: [[string]]          ;; [name, version_req]
+    pub exports: [[string]]       ;; [kind, name, signature]
+end
+
+;; manifest archiwum (przez hlib::parse_manifest_text) w prostej, własnej strukturze
+pub fn parse_manifest(path: string) -> ManifestInfo is
+    let mut info: ManifestInfo = ManifestInfo { name: "", version: "", language: "", language_version: "", description: "", authors: [], created_at: "", signed: false, artifacts: [], deps: [], exports: [] }
+    let r = hlib::parse_manifest_text(manifest_text(path))
+    match r is
+        option::Result::Err(_) => return info
+        option::Result::Ok(m) => is
+            info.name = m.name
+            info.version = m.version
+            info.language = m.language
+            info.language_version = m.language_version
+            info.description = m.description
+            info.authors = m.authors
+            info.created_at = m.created_at
+            info.signed = m.signed
+            for a in m.artifacts is info.artifacts.push([a.path, a.kind, a.target, to_string(a.size)]) end
+            for d in m.dependencies is info.deps.push([d.name, d.version_req]) end
+            for x in m.exports is info.exports.push([x.kind, x.name, x.signature]) end
+            return info
+        end
+    end
+    return info
+end
+
+pub fn verify_report(path: string, trusted_key: string) -> [string] is
+    ;; [ok, signed, signature_valid, trusted, problems...]
+    let ar = hlib::open(path)
+    match ar is
+        option::Result::Err(e) => return ["error", hlib::error_text(e)]
+        option::Result::Ok(a) => is
+            let r = hlib::check(a, trusted_key)
+            let mut out: [string] = [to_string(r.ok), to_string(r.signed), to_string(r.signature_valid), to_string(r.trusted)]
+            for p in r.problems is out.push(p) end
+            return out
+        end
+    end
+    return ["error", "nieznany blad"]
+end
+
+pub fn extract_all(path: string, dest: string) -> string is
+    let ar = hlib::open(path)
+    match ar is
+        option::Result::Err(e) => return hlib::error_text(e)
+        option::Result::Ok(a) => is
+            let r = hlib::extract_to_dir(a, dest)
+            match r is
+                option::Result::Err(e2) => return hlib::error_text(e2)
+                option::Result::Ok(_) => return ""
+            end
+        end
+    end
+    return "nieznany blad"
+end
+
+pub fn pubkey_of(signing_hex: string) -> string is
+    let r = hlib::public_key_hex(signing_hex)
+    match r is
+        option::Result::Ok(s) => return s
+        option::Result::Err(_) => return ""
+    end
+    return ""
+end
