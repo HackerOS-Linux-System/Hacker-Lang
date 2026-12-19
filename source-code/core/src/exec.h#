@@ -1,0 +1,731 @@
+using "2026"
+;; core_exec — tree-walk executor (port core/src/executor.rs): domyślna ścieżka wykonania .hl.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> conv" from "conv"
+mod parser_ast
+mod parser_parser
+mod parser_gen
+mod core_env
+mod core_sys
+mod core_arena
+mod core_quick
+mod core_deps
+mod core_extern
+mod core_libs
+mod coreutils_lib
+
+;; fatal != "" odpowiada `Err(anyhow)` z wersji Rust — przerywa całe wykonanie
+struct ExecRes is
+    pub code: int
+    pub out: string
+    pub has_out: bool
+    pub fatal: string
+end
+
+pub fn ex_ok() -> ExecRes is return ExecRes { code: 0, out: "", has_out: false, fatal: "" } end
+pub fn ex_code(c: int) -> ExecRes is return ExecRes { code: c, out: "", has_out: false, fatal: "" } end
+pub fn ex_fatal(msg: string) -> ExecRes is return ExecRes { code: 1, out: "", has_out: false, fatal: msg } end
+
+;; ── wbudowane exit / test / cd ───────────────────────────────────────────────
+pub fn try_builtin_exit(cmd: string) -> int is
+    let t: string = str::trim(cmd)
+    if t == "exit" is return 0 end
+    if t.starts_with("exit ") is
+        let r: string = str::trim(str::slice(t, 5, t.len()))
+        if parser_ast::is_int_str(r) is return parser_ast::str_to_int_safe(r) end
+        return 1
+    end
+    return -1
+end
+
+fn tokenize_test(s: string) -> [string] is
+    let mut tokens: [string] = []
+    let mut cur: string = ""
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    let mut had_q: bool = false
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 39 && !in_dq is
+            in_sq = !in_sq
+            had_q = true
+        elsif c == 34 && !in_sq is
+            in_dq = !in_dq
+            had_q = true
+        elsif (c == 32 || c == 9) && !in_sq && !in_dq is
+            if cur != "" || had_q is
+                tokens.push(cur)
+                cur = ""
+                had_q = false
+            end
+        else is
+            cur = cur + str_from_byte(c)
+        end
+        i += 1
+    end
+    if cur != "" || had_q is tokens.push(cur) end
+    return tokens
+end
+
+fn b2c(b: bool) -> int is
+    if b is return 0 end
+    return 1
+end
+
+fn num_cmp(a: string, op: string, b: string) -> int is
+    let x: int = parser_ast::str_to_int_safe(a)
+    let y: int = parser_ast::str_to_int_safe(b)
+    if op == "-eq" is return b2c(x == y) end
+    if op == "-ne" is return b2c(x != y) end
+    if op == "-lt" is return b2c(x < y) end
+    if op == "-le" is return b2c(x <= y) end
+    if op == "-gt" is return b2c(x > y) end
+    return b2c(x >= y)
+end
+
+;; -1 = to nie jest wyrażenie test; 0/1 = wynik
+pub fn try_builtin_test(s0: string) -> int is
+    let s1: string = str::trim(s0)
+    let mut s: string = ""
+    if s1.starts_with("[ ") && s1.ends_with(" ]") is
+        s = str::trim(str::slice(s1, 2, s1.len() - 2))
+    elsif s1.starts_with("test ") is
+        s = str::trim(str::slice(s1, 4, s1.len()))
+    elsif s1 == "test" is
+        s = ""
+    else is
+        return -1
+    end
+    let tk: [string] = tokenize_test(s)
+    if tk.len() == 2 is
+        let flag: string = tk[0]
+        let val: string = tk[1]
+        if flag == "-n" is return b2c(val != "") end
+        if flag == "-z" is return b2c(val == "") end
+        if flag == "-e" is return b2c(fs::exists(val)) end
+        if flag == "-f" is return b2c(fs::is_file(val)) end
+        if flag == "-d" is return b2c(fs::is_dir(val)) end
+        if flag == "-s" is return b2c(fs::exists(val) && fs::size(val) > 0) end
+        if flag == "-r" || flag == "-x" || flag == "-L" || flag == "-h" is
+            return core_sys::run_inherit("test " + flag + " " + core_sys::sq(val))
+        end
+        return -1
+    end
+    if tk.len() == 1 is return b2c(tk[0] != "") end
+    if tk.len() == 3 is
+        let op: string = tk[1]
+        if op == "=" || op == "==" is return b2c(tk[0] == tk[2]) end
+        if op == "!=" is return b2c(tk[0] != tk[2]) end
+        if op == "-eq" || op == "-ne" || op == "-lt" || op == "-le" || op == "-gt" || op == "-ge" is
+            return num_cmp(tk[0], op, tk[2])
+        end
+        return -1
+    end
+    return -1
+end
+
+;; ── uruchamianie komend ──────────────────────────────────────────────────────
+fn wrap_cmd(cmd: string, sudo: bool, isolated: bool) -> string is
+    let inner: string = "bash -c " + core_sys::sq(cmd)
+    let iso: string = "unshare --mount --pid --net --fork -- "
+    if sudo && isolated is return "sudo " + iso + inner end
+    if sudo is return "sudo " + inner end
+    if isolated is return iso + inner end
+    return inner
+end
+
+fn run_command(raw: string, sudo: bool, isolated: bool, interpolate: bool, env: core_env::Env, capture: bool) -> ExecRes is
+    let mut expanded: string = raw
+    if interpolate || raw.contains("@") is expanded = core_env::interpolate(env, raw) end
+    let trimmed: string = str::trim(expanded)
+    let ec: int = try_builtin_exit(trimmed)
+    if ec >= 0 is exit(ec) end
+    let tc: int = try_builtin_test(trimmed)
+    if tc >= 0 is return ex_code(tc) end
+    if trimmed == "cd" || trimmed.starts_with("cd ") is
+        let mut target: string = str::trim(str::slice(trimmed, 2, trimmed.len()))
+        if target == "" is
+            target = osenv::get("HOME")
+            if target == "" is return ex_fatal("cd: brak zmiennej środowiskowej HOME (potrzebna dla `cd` bez argumentu)") end
+        end
+        if !fs::is_dir(target) is return ex_fatal("cd: nie można przejść do '" + target + "'") end
+        fs::chdir(target)
+        return ex_ok()
+    end
+    if trimmed == "" is return ex_ok() end
+    let full: string = wrap_cmd(trimmed, sudo, isolated)
+    if capture is
+        let r: core_sys::Run = core_sys::run_capture(full)
+        return ExecRes { code: r.code, out: r.out, has_out: true, fatal: "" }
+    end
+    return ex_code(core_sys::run_inherit(full))
+end
+
+fn export_value(v: parser_ast::ExportValue, env: core_env::Env) -> string is
+    match v is
+        parser_ast::ExportValue::ExpSingle(parts) => return core_env::resolve_string_parts(env, parts)
+        parser_ast::ExportValue::ExpList(items) => is
+            let mut xs: [string] = []
+            for p in items is xs.push(core_env::resolve_string_parts(env, p)) end
+            return str::join(xs, ":")
+        end
+    end
+    return ""
+end
+
+;; ── główna pętla ─────────────────────────────────────────────────────────────
+pub fn exec_nodes(nodes: [parser_ast::Node], env: core_env::Env) -> ExecRes is
+    let mut last: ExecRes = ex_ok()
+    for node in nodes is
+        let mut is_cond: bool = false
+        match node is
+            parser_ast::Node::Conditional(_, _) => is_cond = true
+            _ => write_no_op()
+        end
+        let prev: int = env.last_exit
+        let r: ExecRes = exec_node(node, env)
+        if r.fatal != "" is return r end
+        if is_cond is env.last_exit = prev else is env.last_exit = r.code end
+        last = r
+    end
+    return last
+end
+
+fn write_no_op() is
+end
+
+fn clean_out(s: string) -> string is
+    return core_sys::trim_nl(s)
+end
+
+pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
+    match node is
+        parser_ast::Node::LineComment(_) => return ex_ok()
+        parser_ast::Node::DocComment(_) => return ex_ok()
+        parser_ast::Node::BlockComment(_) => return ex_ok()
+        parser_ast::Node::Print(parts) => is
+            write(core_env::resolve_string_parts(env, parts))
+            return ex_ok()
+        end
+        parser_ast::Node::BuiltinCmd(raw) => is
+            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::interpolate(env, raw), false)
+            if r.err != "" is
+                core_sys::eprint("\x1b[31m[/>]\x1b[0m " + r.err)
+                return ex_code(1)
+            end
+            env.last_exit = r.code
+            return ex_code(r.code)
+        end
+        parser_ast::Node::BuiltinPipeToVar(raw, var_name) => is
+            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::interpolate(env, raw), true)
+            if r.err != "" is
+                core_sys::eprint("\x1b[31m[/>]\x1b[0m " + r.err)
+                return ex_code(1)
+            end
+            core_env::set_var(env, var_name, core_env::Value::VStr(clean_out(r.out)))
+            env.last_exit = r.code
+            return ex_code(r.code)
+        end
+        parser_ast::Node::QuickCall(name, args) => is
+            let q: core_quick::QuickRes = core_quick::exec_quick(name, args, env)
+            if q.fatal != "" is return ex_fatal(q.fatal) end
+            return ex_code(q.code)
+        end
+        parser_ast::Node::QuickPipeToVar(name, args, var_name) => is
+            let q: core_quick::QuickRes = core_quick::exec_quick_capture(name, args, env)
+            if q.fatal != "" is return ex_fatal(q.fatal) end
+            let v: string = core_env::value_to_string(core_env::get_var(env, "__quick_out"))
+            core_env::set_var(env, var_name, core_env::Value::VStr(clean_out(v)))
+            env.last_exit = 0
+            return ex_ok()
+        end
+        parser_ast::Node::ArenaFuncDef(name, size, body) => is
+            core_env::define_arena_function(env, name, body, size.size)
+            return ex_ok()
+        end
+        parser_ast::Node::ArenaFuncCall(name, args) => return exec_arena_call(name, args, env)
+        parser_ast::Node::Command(raw, mode, _) => is
+            let trimmed: string = str::trim(raw)
+            let ec: int = try_builtin_exit(trimmed)
+            if ec >= 0 is exit(ec) end
+            if trimmed.starts_with("echo ") || trimmed == "echo" is return ex_fatal("'echo' jest zabroniony. Użyj '~>'.") end
+            let mut sudo: bool = false
+            let mut iso: bool = false
+            let mut interp: bool = false
+            match mode is
+                parser_ast::CommandMode::Plain => write_no_op()
+                parser_ast::CommandMode::Sudo => sudo = true
+                parser_ast::CommandMode::Isolated => iso = true
+                parser_ast::CommandMode::IsolatedSudo => is
+                    sudo = true
+                    iso = true
+                end
+                parser_ast::CommandMode::WithVars => interp = true
+                parser_ast::CommandMode::WithVarsSudo => is
+                    sudo = true
+                    interp = true
+                end
+                parser_ast::CommandMode::WithVarsIsolated => is
+                    iso = true
+                    interp = true
+                end
+                parser_ast::CommandMode::Builtin => interp = true
+            end
+            return run_command(raw, sudo, iso, interp, env, false)
+        end
+        parser_ast::Node::HshCommand(raw) => is
+            let e: string = str::trim(core_env::interpolate(env, raw))
+            if !core_sys::is_installed("hsh") is return ex_fatal("hsh nie znaleziony: No such file or directory (os error 2)") end
+            return ex_code(core_sys::run_tty("hsh -c " + core_sys::sq(e)))
+        end
+        parser_ast::Node::Background(raw) => is
+            let e: string = str::trim(core_env::interpolate(env, raw))
+            let r: core_sys::Run = core_sys::run_capture("sh -c " + core_sys::sq(e) + " > /dev/null 2>&1 & echo $!")
+            let pid: string = core_sys::trim_nl(r.out)
+            core_env::set_var(env, "_bg_pid", core_env::Value::VNum(parser_ast::str_to_int_safe(pid) + 0.0))
+            core_sys::eprint("\x1b[90m[hl &] PID=" + pid + "\x1b[0m")
+            return ex_ok()
+        end
+        parser_ast::Node::RepeatN(count, body) => is
+            let mut last: ExecRes = ex_ok()
+            let mut i: int = 0
+            while i < count is
+                last = exec_nodes(body, env)
+                if last.fatal != "" is return last end
+                env.last_exit = last.code
+                i += 1
+            end
+            return last
+        end
+        parser_ast::Node::FileImport(path, detail) => is
+            let expanded: string = core_env::interpolate(env, path)
+            let mut resolved: string = expanded
+            if !expanded.contains(".") && !expanded.ends_with(".hl") is resolved = expanded + ".hl" end
+            if !fs::exists(resolved) is return ex_fatal("Import: plik nie istnieje: '" + resolved + "'") end
+            if detail != "" is core_env::set_var(env, "_import_detail", core_env::Value::VStr(detail)) end
+            let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(resolved))
+            if p.err != "" is return ex_fatal(p.err) end
+            return exec_nodes(p.nodes, env)
+        end
+        parser_ast::Node::DirImport(path) => is
+            let expanded: string = core_env::interpolate(env, path)
+            if !fs::exists(expanded) is return ex_fatal("<* import: katalog nie istnieje: '" + expanded + "'") end
+            if !fs::is_dir(expanded) is return ex_fatal("<* import: '" + expanded + "' nie jest katalogiem (użyj << dla pliku)") end
+            let imports_file: string = core_sys::path_join(expanded, "imports.hl")
+            if !fs::exists(imports_file) is
+                return ex_fatal("<* import: brak '" + imports_file + "' w katalogu '" + expanded + "'\nUtwórz plik imports.hl z listą << plików do zaimportowania")
+            end
+            let abs_dir: string = core_sys::trim_nl(core_sys::run_capture("cd " + core_sys::sq(expanded) + " && pwd").out)
+            core_env::set_var(env, "_module_dir", core_env::Value::VStr(abs_dir))
+            core_env::set_var(env, "_module_name", core_env::Value::VStr(core_sys::basename(expanded)))
+            let saved: string = fs::cwd()
+            fs::chdir(abs_dir)
+            let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(imports_file))
+            if p.err != "" is
+                fs::chdir(saved)
+                return ex_fatal(p.err)
+            end
+            let r: ExecRes = exec_nodes(p.nodes, env)
+            fs::chdir(saved)
+            return r
+        end
+        parser_ast::Node::Goroutine(name, body) => is
+            ;; H# 2026 nie ma wątków w `std`; goroutine wykonuje się w kopii środowiska (jak w wersji Rust,
+            ;; zmiany zmiennych nie wracają do rodzica), ale synchronicznie.
+            let mut nm: string = name
+            if nm == "" is nm = "<goroutine>" end
+            let child: core_env::Env = core_env::env_child(env)
+            core_sys::eprint("\x1b[35m[hl :*] goroutine '" + nm + "' uruchomiona\x1b[0m")
+            exec_nodes(body, child)
+            return ex_ok()
+        end
+        parser_ast::Node::Channel(name) => is
+            core_env::set_var(env, "__chan_" + name, core_env::Value::VStr(""))
+            return ex_ok()
+        end
+        parser_ast::Node::ChannelOp(name) => is
+            write(core_env::value_to_string(core_env::get_var(env, "__chan_" + name)))
+            return ex_ok()
+        end
+        parser_ast::Node::VarDecl(name, _, value) => is
+            let v: core_env::Value = eval_var_value(value, env)
+            core_env::set_var(env, name, v)
+            return ex_ok()
+        end
+        parser_ast::Node::Export(name, value) => is
+            let resolved: string = export_value(value, env)
+            osenv::set(name, resolved)
+            core_env::set_var(env, name, core_env::Value::VStr(resolved))
+            return ex_ok()
+        end
+        parser_ast::Node::VarRef(name) => is
+            write(core_env::value_to_string(core_env::get_var(env, name)))
+            return ex_ok()
+        end
+        parser_ast::Node::ExternDef(file, rt, body) => is
+            let b: ExecRes = exec_nodes(body, env)
+            if b.fatal != "" is return b end
+            let r: core_extern::ExtRes = core_extern::run_extern(file, rt, env)
+            if r.fatal != "" is return ex_fatal(r.fatal) end
+            core_env::set_var(env, "_extern_result", core_env::Value::VStr(""))
+            core_env::set_var(env, "_extern_exit", core_env::Value::VNum(r.code + 0.0))
+            env.last_exit = r.code
+            return ex_code(r.code)
+        end
+        parser_ast::Node::Dependency(name, apt) => is
+            let auto: bool = osenv::get("HL_INSTALL_DEPS") == "1"
+            let r: core_deps::DepResult = core_deps::resolve_dependency(name, apt, auto)
+            if core_deps::dep_available(r) is return ex_ok() end
+            return ex_code(1)
+        end
+        parser_ast::Node::Import(lib, detail) => is
+            let e: string = core_libs::resolve_import(lib, detail, env)
+            if e != "" is return ex_fatal(e) end
+            return ex_ok()
+        end
+        parser_ast::Node::FuncDef(name, body) => is
+            core_env::define_function(env, name, body)
+            return ex_ok()
+        end
+        parser_ast::Node::FuncCall(name) => is
+            if !core_env::has_function(env, name) is return ex_fatal("Niezdefiniowana funkcja: '" + name + "'") end
+            if env.depth >= 512 is return ex_fatal("Przekroczono maksymalną głębokość wywołań (512): '" + name + "'") end
+            env.depth += 1
+            let r = exec_nodes(core_env::get_function(env, name), env)
+            env.depth -= 1
+            return r
+        end
+        parser_ast::Node::Conditional(cond, body) => is
+            let mut run: bool = false
+            match cond is
+                parser_ast::ConditionKind::CondOk => run = env.last_exit == 0
+                parser_ast::ConditionKind::CondErr => run = env.last_exit != 0
+            end
+            if run is return exec_nodes(body, env) end
+            return ex_ok()
+        end
+        parser_ast::Node::ForIn(var, iterable, body) => is
+            let iter_str: string = core_env::resolve_string_parts(env, iterable)
+            let mut last: ExecRes = ex_ok()
+            for item in str::split_whitespace(iter_str) is
+                core_env::set_var(env, var, core_env::Value::VStr(item))
+                last = exec_nodes(body, env)
+                if last.fatal != "" is return last end
+                env.last_exit = last.code
+            end
+            return last
+        end
+        parser_ast::Node::WhileLoop(cond, body) => is
+            let mut iterations: int = 0
+            while true is
+                if iterations >= 1000000 is return ex_fatal("Pętla while: przekroczono limit 1000000 iteracji") end
+                iterations += 1
+                let cs: string = core_env::resolve_string_parts(env, cond)
+                if !eval_condition(cs, env) is break end
+                let r: ExecRes = exec_nodes(body, env)
+                if r.fatal != "" is return r end
+                env.last_exit = r.code
+            end
+            return ex_ok()
+        end
+        parser_ast::Node::MatchExpr(subject, arms) => is
+            let subj: string = core_env::resolve_string_parts(env, subject)
+            let mut wildcard: int = -1
+            let mut i: int = 0
+            while i < arms.len() is
+                let pattern: string = str::trim(arms[i].pattern)
+                if pattern == "*" is
+                    wildcard = i
+                elsif pattern == subj || core_env::interpolate(env, pattern) == subj is
+                    let r: ExecRes = exec_nodes(arms[i].body, env)
+                    if r.fatal != "" is return r end
+                    return ex_ok()
+                end
+                i += 1
+            end
+            if wildcard >= 0 is
+                let r: ExecRes = exec_nodes(arms[wildcard].body, env)
+                if r.fatal != "" is return r end
+            end
+            return ex_ok()
+        end
+        parser_ast::Node::Arithmetic(expr, assign) => is
+            let expanded: string = core_env::interpolate(env, expr)
+            let result: string = arith_eval(expanded)
+            if assign != "" is
+                core_env::set_var(env, assign, core_env::Value::VStr(result))
+            else is
+                write(result)
+            end
+            return ex_ok()
+        end
+        parser_ast::Node::PipeToVar(command, mode, var_name) => is
+            let mut sudo: bool = false
+            let mut iso: bool = false
+            match mode is
+                parser_ast::CommandMode::Sudo => sudo = true
+                parser_ast::CommandMode::IsolatedSudo => is
+                    sudo = true
+                    iso = true
+                end
+                parser_ast::CommandMode::WithVarsSudo => sudo = true
+                parser_ast::CommandMode::Isolated => iso = true
+                parser_ast::CommandMode::WithVarsIsolated => iso = true
+                _ => write_no_op()
+            end
+            let r: ExecRes = run_command(command, sudo, iso, true, env, true)
+            if r.fatal != "" is return r end
+            core_env::set_var(env, var_name, core_env::Value::VStr(str::trim(r.out)))
+            return ex_code(r.code)
+        end
+        parser_ast::Node::HackerOsApi(tool, args) => is
+            let a: string = str::trim(core_env::resolve_string_parts(env, args))
+            if !core_sys::is_installed(tool.binary) is
+                core_sys::eprint("\x1b[33m[hl ||]\x1b[0m Narzędzie '" + tool.binary + "' nie jest zainstalowane.")
+                return ex_code(127)
+            end
+            let mut cmd: string = tool.binary
+            if a != "" is cmd = tool.binary + " " + a end
+            return run_command(cmd, false, false, false, env, false)
+        end
+        parser_ast::Node::Block(nodes) => return exec_nodes(nodes, env)
+    end
+    return ex_ok()
+end
+
+fn exec_arena_call(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> ExecRes is
+    if !core_env::is_arena_function(env, name) is return ex_fatal("Niezdefiniowana arena function: '::" + name + "'") end
+    let i: int = env.aidx.get(name).unwrap_or(0)
+    let body: [parser_ast::Node] = env.abodies[i]
+    let size: int = env.asizes[i]
+    let resolved: string = core_env::resolve_string_parts(env, args)
+    let ctx: core_arena::Arena = core_arena::arena_new(size)
+    let child: core_env::Env = core_env::env_child(env)
+    core_env::set_var(child, "_arena_args", core_env::Value::VStr(resolved))
+    core_env::set_var(child, "_arena_name", core_env::Value::VStr(name))
+    core_env::set_var(child, "_arena_size", core_env::Value::VNum(size + 0.0))
+    let r: ExecRes = exec_nodes(body, child)
+    if r.fatal != "" is return r end
+    let mut k: int = 0
+    while k < child.names.len() is
+        if child.names[k] != "_arena_args" && child.names[k] != "_arena_name" && child.names[k] != "_arena_size" is
+            match child.vals[k] is
+                core_env::Value::VNil => write_no_op()
+                _ => core_env::set_var(env, child.names[k], child.vals[k])
+            end
+        end
+        k += 1
+    end
+    env.last_exit = child.last_exit
+    if osenv::get("HL_DEBUG") == "1" is core_sys::eprint("[arena] ::" + name + "  " + core_arena::arena_stats(ctx)) end
+    return r
+end
+
+fn eval_var_value(value: parser_ast::VarValue, env: core_env::Env) -> core_env::Value is
+    match value is
+        parser_ast::VarValue::VString(s) => return core_env::Value::VStr(s)
+        parser_ast::VarValue::VInt(n) => return core_env::Value::VNum(n + 0.0)
+        parser_ast::VarValue::VFloat(n) => return core_env::Value::VNum(n)
+        parser_ast::VarValue::VNumber(n) => return core_env::Value::VNum(n)
+        parser_ast::VarValue::VBool(b) => return core_env::Value::VBool(b)
+        parser_ast::VarValue::VInterpolated(p) => return core_env::Value::VStr(core_env::resolve_string_parts(env, p))
+        parser_ast::VarValue::VCmdOutput(cmd) => is
+            let r: ExecRes = run_command(cmd, false, false, true, env, true)
+            return core_env::Value::VStr(str::trim(r.out))
+        end
+        parser_ast::VarValue::VArithmetic(expr) => return core_env::Value::VStr(arith_eval(core_env::interpolate(env, expr)))
+        parser_ast::VarValue::VList(items) => is
+            let mut xs: [core_env::Value] = []
+            for v in items is
+                match v is
+                    parser_ast::VarValue::VString(s) => xs.push(core_env::Value::VStr(s))
+                    parser_ast::VarValue::VInt(n) => xs.push(core_env::Value::VNum(n + 0.0))
+                    parser_ast::VarValue::VFloat(n) => xs.push(core_env::Value::VNum(n))
+                    parser_ast::VarValue::VNumber(n) => xs.push(core_env::Value::VNum(n))
+                    parser_ast::VarValue::VBool(b) => xs.push(core_env::Value::VBool(b))
+                    _ => xs.push(core_env::Value::VNil)
+                end
+            end
+            return core_env::Value::VList(xs)
+        end
+        parser_ast::VarValue::VMap(_) => return core_env::Value::VStr("")
+    end
+    return core_env::Value::VNil
+end
+
+;; ── arytmetyka ───────────────────────────────────────────────────────────────
+struct Num is
+    pub ok: bool
+    pub v: f64
+end
+
+fn nbad() -> Num is return Num { ok: false, v: 0.0 } end
+fn nval(v: f64) -> Num is return Num { ok: true, v: v } end
+
+pub fn arith_eval(expr: string) -> string is
+    let e: string = str::trim(expr)
+    if e == "" is return "0" end
+    let r: Num = eval_additive(e)
+    if r.ok is return core_env::num_to_string(r.v) end
+    ;; fallback: powłoka $(( ))
+    let out: core_sys::Run = core_sys::run_capture("sh -c " + core_sys::sq("echo $(( " + e + " ))"))
+    let s: string = str::trim(out.out)
+    if out.code == 0 && s != "" && (s != "0" || e == "0") is return s end
+    return "0"
+end
+
+fn eval_additive(s: string) -> Num is
+    let mut depth: int = 0
+    let mut pos: int = -1
+    let mut op: int = 0
+    let mut i: int = s.len() - 1
+    while i >= 0 is
+        let c: int = byte_at(s, i)
+        if c == 41 is depth += 1
+        elsif c == 40 is depth -= 1
+        elsif c == 43 && depth == 0 && i > 0 is
+            pos = i
+            op = 43
+            break
+        elsif c == 45 && depth == 0 && i > 0 && byte_at(s, i - 1) != 42 && byte_at(s, i - 1) != 47 is
+            pos = i
+            op = 45
+            break
+        end
+        i -= 1
+    end
+    if pos >= 0 is
+        let l: Num = eval_multiplicative(str::trim(str::slice(s, 0, pos)))
+        if !l.ok is return nbad() end
+        let r: Num = eval_multiplicative(str::trim(str::slice(s, pos + 1, s.len())))
+        if !r.ok is return nbad() end
+        if op == 43 is return nval(l.v + r.v) end
+        return nval(l.v - r.v)
+    end
+    return eval_multiplicative(s)
+end
+
+fn eval_multiplicative(s: string) -> Num is
+    let mut depth: int = 0
+    let mut pos: int = -1
+    let mut op: int = 0
+    let mut i: int = s.len() - 1
+    while i >= 0 is
+        let c: int = byte_at(s, i)
+        if c == 41 is depth += 1
+        elsif c == 40 is depth -= 1
+        elsif c == 42 && depth == 0 && i + 1 < s.len() && byte_at(s, i + 1) != 42 is
+            pos = i
+            op = 42
+            break
+        elsif c == 47 && depth == 0 is
+            pos = i
+            op = 47
+            break
+        elsif c == 37 && depth == 0 is
+            pos = i
+            op = 37
+            break
+        end
+        i -= 1
+    end
+    if pos >= 0 is
+        let l: Num = eval_unary(str::trim(str::slice(s, 0, pos)))
+        if !l.ok is return nbad() end
+        let r: Num = eval_unary(str::trim(str::slice(s, pos + 1, s.len())))
+        if !r.ok is return nbad() end
+        if op == 42 is return nval(l.v * r.v) end
+        if op == 47 is
+            if r.v == 0.0 is return nval(0.0) end
+            return nval(l.v / r.v)
+        end
+        if r.v == 0.0 is return nval(0.0) end
+        let a: int = conv::float_to_int(l.v)
+        let b: int = conv::float_to_int(r.v)
+        return nval((a % b) + 0.0)
+    end
+    return eval_unary(s)
+end
+
+fn eval_unary(s0: string) -> Num is
+    let s: string = str::trim(s0)
+    if s.starts_with("-") is
+        let a: Num = eval_atom(str::trim(str::slice(s, 1, s.len())))
+        if !a.ok is return nbad() end
+        return nval(0.0 - a.v)
+    end
+    return eval_atom(s)
+end
+
+fn eval_atom(s0: string) -> Num is
+    let s: string = str::trim(s0)
+    if s == "" is return nbad() end
+    if s.starts_with("(") && s.ends_with(")") is return eval_additive(str::trim(str::slice(s, 1, s.len() - 1))) end
+    if parser_ast::is_float_str(s) is return nval(conv::str_to_float(s)) end
+    return nbad()
+end
+
+;; ── warunki pętli ?~ ─────────────────────────────────────────────────────────
+fn find_operator(s: string, op: string) -> int is
+    let mut i: int = 0
+    while i + op.len() <= s.len() is
+        if str::slice(s, i, i + op.len()) == op is
+            let mut ok: bool = true
+            if op == ">" || op == "<" is ok = i + 1 >= s.len() || byte_at(s, i + 1) != 61 end
+            if ok is return i end
+        end
+        i += 1
+    end
+    return -1
+end
+
+fn fl(s: string) -> f64 is
+    if parser_ast::is_float_str(s) is return conv::str_to_float(s) end
+    return 0.0
+end
+
+fn strip_dq(s: string) -> string is
+    let mut t: string = s
+    while t.starts_with("\"") is t = str::slice(t, 1, t.len()) end
+    while t.ends_with("\"") is t = str::slice(t, 0, t.len() - 1) end
+    return t
+end
+
+fn eval_condition(cond0: string, env: core_env::Env) -> bool is
+    let cond: string = str::trim(core_env::interpolate(env, cond0))
+    if cond == "" is return false end
+    if cond == "true" is return true end
+    if cond == "false" is return false end
+    for op in ["==", "!=", ">=", "<=", ">", "<"] is
+        let pos: int = find_operator(cond, op)
+        if pos >= 0 is
+            let left_raw: string = str::trim(str::slice(cond, 0, pos))
+            let right: string = strip_dq(str::trim(str::slice(cond, pos + op.len(), cond.len())))
+            let mut lv: string = left_raw
+            if left_raw.starts_with("@") is lv = core_env::value_to_string(core_env::get_var(env, str::slice(left_raw, 1, left_raw.len()))) end
+            if op == "==" is return lv == right end
+            if op == "!=" is return lv != right end
+            if op == ">=" is return fl(lv) >= fl(right) end
+            if op == "<=" is return fl(lv) <= fl(right) end
+            if op == ">" is return fl(lv) > fl(right) end
+            return fl(lv) < fl(right)
+        end
+    end
+    if cond.starts_with("@") is
+        let v: string = core_env::value_to_string(core_env::get_var(env, str::slice(cond, 1, cond.len())))
+        return v != "" && v != "false" && v != "0"
+    end
+    return core_sys::run_inherit("sh -c " + core_sys::sq(cond)) == 0
+end
+
+;; ── API wysokiego poziomu (lib.rs) ───────────────────────────────────────────
+pub fn run_source(source: string, env: core_env::Env) -> ExecRes is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is return ex_fatal(p.err) end
+    core_env::set_var(env, "HL_GEN", core_env::Value::VStr(to_string(parser_gen::gen_number(p.gen))))
+    if p.shebang.present is core_env::set_var(env, "HL_SHEBANG", core_env::Value::VStr(p.shebang.raw)) end
+    return exec_nodes(p.nodes, env)
+end
