@@ -1,61 +1,30 @@
-// cargo
-// rustc
-// go [golang]
+// h#
+// bit
 
-;; hl build.hl                    -> buduje binarke Hacker Lang (cargo) + hl-docs (go)
-;; hl build.hl -- playground      -> buduje WYLACZNIE source-code/playground do WASM,
-;;                                   wynik: dist/hl-playground.wasm (+ glue JS)
+;; hl build.hl                    -> buduje binarkę Hacker Lang (H# + bit) + hl-docs (H# + bit)
+;; hl build.hl -- playground      -> buduje WYŁĄCZNIE source-code/playground do WASM
+;;                                   wynik: source-code/playground/build/hl-playground.{js,wasm}
 ;;
-;; UWAGA na "--": to WYMAGANE przez clap (Cli.script_args ma last=true) —
-;; `hl build.hl playground` (bez "--") zwroci "unexpected argument 'playground'",
-;; bo bez separatora `playground` probuje sparsowac sie jako FLAGA/OPCJA hl,
-;; nie jako argument przekazywany DALEJ do samego skryptu. Dziala tak samo
-;; przez `hl run build.hl -- playground`.
+;; Wymaga: h# (kompilator) i bit (menedżer pakietów). Dla `-- playground` bit sam pobiera
+;; emsdk do cache/env/emsdk (nie dotyka .bashrc).
 ;;
-;; Wymaga (tylko dla `-- playground`):
-;;   rustup target add wasm32-unknown-unknown
-;;   cargo install wasm-bindgen-cli --version <ta sama co w Cargo.lock>
-
-;; UWAGA: @arg0 to zmienna Env ustawiona bezpośrednio przez `hl` (tree-walk
-;; executor — domyślna ścieżka wykonania .hl, bez --jit), NIE zmienna
-;; środowiskowa OS — `:: env arg0` (czyta std::env::var) tu nie zadziała,
-;; bo tree-walk nigdy nie ustawia arg0 jako env procesu, tylko jako zmienną
-;; Env dostępną wprost pod @arg0. Odczyt @arg0, gdy w ogóle nie podano
-;; żadnych argumentów, jest bezpieczny — Env spada wtedy sam na
-;; std::env::var("arg0") (zwykle też nieustawione -> pusty string), więc
-;; poniższy switch zawsze trafia w `| *` bez błędu.
+;; UWAGA: @arg0 to zmienna Env ustawiana przez `hl` — "--" jest WYMAGANE przed argumentami
+;; skryptu (`hl build.hl -- playground`), inaczej `playground` zostanie sparsowane jako opcja hl.
 
 ? switch @arg0
 | playground
     ~> === Hacker Lang playground -> WASM ===
-
-    > rustup target add wasm32-unknown-unknown
-
-    ~> Kompiluje source-code/playground (release, wasm32-unknown-unknown)...
-    > cargo build --release -p hl-playground --target wasm32-unknown-unknown
-
-    > mkdir -p dist
-
-    ~> Generuje glue JS + procesuje .wasm (wasm-bindgen)...
-    ~> (jesli ponizej wywali sie 'No such file or directory' -> zainstaluj:
-    ~>  cargo install wasm-bindgen-cli --version <wersja z Cargo.lock>)
-    > wasm-bindgen target/wasm32-unknown-unknown/release/hl_playground.wasm --target web --out-dir dist --out-name hl-playground-raw
-
-    ;; wasm-bindgen nazywa wynikowy plik binarny "<out-name>_bg.wasm" —
-    ;; zmieniamy na dokladnie zadana nazwe: hl-playground.wasm
-    > mv dist/hl-playground-raw_bg.wasm dist/hl-playground.wasm
-    > mv dist/hl-playground-raw.js dist/hl-playground.js
-
-    ~> Gotowe: dist/hl-playground.wasm + dist/hl-playground.js
-    ~> Uzycie w HTML: <script type="module">
-    ~> import init, { run_hl } from "./dist/hl-playground.js";
-    ~> await init();
-    ~> const result = run_hl("~> Hello from Hacker Lang!");
-    ~> console.log(result.output);
-    ~> </script>
+    > cd source-code/playground && bit build --target wasm
+    ~> Gotowe: source-code/playground/build/hl-playground.js + .wasm
+    ~> Uruchom lokalnie: cd source-code/playground && bit run serve  (http://localhost:8080)
 | *
-    ~> === Hacker Lang: build pelny ===
-    > cargo build --release
-    > cd source-code/docs && go get hl-docs && go build
-    ~> Gotowe.
+    ~> === Hacker Lang -> H# + bit.io ===
+    ~> [1/2] hl (H#)...
+    > cd source-code/cli && bit build --release
+    ~> [2/2] hl-docs (H#)...
+    > cd source-code/docs && bit build --release
+    ~> Gotowe:
+    ~>   cache/build/hl/release/hl
+    ~>   cache/build/hl-docs/release/hl-docs
+    ~> Instalacja: sudo install -Dm755 cache/build/hl/release/hl /usr/bin/hl
 done
