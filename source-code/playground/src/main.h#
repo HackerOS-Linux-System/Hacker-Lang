@@ -1,0 +1,64 @@
+using "2026"
+;; hl-playground — Hacker Lang w przeglądarce (H# → C++ → WebAssembly przez bibliotekę `wasm`).
+;; Zastępuje wasm-bindgen: zamiast eksportu `run_hl` do JS strona jest budowana w całości z H#
+;; (textarea + przycisk "Uruchom" + wyjście) i woła ten sam parser/kompilator/VM co natywny `hl`.
+use "bit -> wasm" from "wasm"
+use "workspace -> syntax"
+use "workspace -> parser"
+
+pub let DEFAULT_SRC: string = "#!/usr/bin/hl\nusing <gen 2>\n\n~> Hello from Hacker Lang!\n\n% n: int = 6\n$( @n * 7 ) -> answer\n~> 6 * 7 = @answer\n\n: greet def\n    ~> Witaj, @who\ndone\n% who = playground\n-- greet\n\n@ x in a b c\n    ~> item @x\ndone\n"
+
+fn style(el: wasm::web_dom::Element, css: string) is
+    el.set_attr("style", css)
+end
+
+fn main() is
+    let root: wasm::web_dom::Element = wasm::web_dom::body()
+    root.set_html("")
+    style(root, "font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:24px;max-width:960px;margin-inline:auto")
+
+    let title: wasm::web_dom::Element = wasm::web_dom::create("h1")
+    title.set_text("Hacker Lang playground — gen 2 (H# + wasm)")
+    root.append(title)
+
+    let editor: wasm::web_dom::Element = wasm::web_dom::create("textarea")
+    editor.set_attr("id", "hl-src")
+    editor.set_attr("spellcheck", "false")
+    style(editor, "width:100%;height:320px;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:12px;font:14px/1.5 ui-monospace,monospace")
+    editor.set_value(DEFAULT_SRC)
+    root.append(editor)
+
+    let run: wasm::web_dom::Element = wasm::web_dom::create("button")
+    run.set_attr("id", "hl-run")
+    run.set_text("▶ Uruchom")
+    style(run, "margin:12px 0;padding:8px 18px;background:#238636;color:#fff;border:0;border-radius:6px;font-size:15px;cursor:pointer")
+    root.append(run)
+
+    let out: wasm::web_dom::Element = wasm::web_dom::create("pre")
+    out.set_attr("id", "hl-out")
+    style(out, "background:#010409;border:1px solid #30363d;border-radius:8px;padding:12px;min-height:120px;white-space:pre-wrap")
+    root.append(out)
+
+    let ver: wasm::web_dom::Element = wasm::web_dom::create("p")
+    ver.set_text("playground " + play_core::playground_version())
+    style(ver, "color:#8b949e;font-size:12px")
+    root.append(ver)
+
+    ;; pierwszy listener ma id 0 — wraca do wasm_on_event(KIND_DOM_EVENT, 0, ...)
+    wasm::web_events::listen(run, "click")
+end
+
+pub fn wasm_on_event(kind: int, id: int, num: f64, text: string) is
+    if kind == wasm::web_events::KIND_DOM_EVENT && id == 0 is
+        let src: string = wasm::web_dom::by_id("hl-src").value()
+        let r: play_core::RunResult = play_core::run_hl(src)
+        let out: wasm::web_dom::Element = wasm::web_dom::by_id("hl-out")
+        if r.ok is
+            out.set_text(r.output + "\n[exit " + to_string(r.exit_code) + "]")
+            style(out, "background:#010409;border:1px solid #238636;border-radius:8px;padding:12px;min-height:120px;white-space:pre-wrap")
+        else is
+            out.set_text(r.output + "\n" + r.error)
+            style(out, "background:#010409;border:1px solid #da3633;border-radius:8px;padding:12px;min-height:120px;white-space:pre-wrap;color:#ff7b72")
+        end
+    end
+end
