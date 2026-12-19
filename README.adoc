@@ -224,7 +224,7 @@ Przy nazwach wielowyrazowych wygrywa najdłuższe dopasowanie: `|| HackerOS Comp
 to narzędzie `HackerOS Comp` z argumentem `x`, a `|| HackerOS x` to `HackerOS`
 z argumentem `x`. Uruchamiana jest binarka o nazwie małymi literami z myślnikami
 zamiast spacji (`hacker-mode`, `hackeros-comp`); wyjątki (`H#`, `Blue-Environment`,
-`HackerScript` → `hackerscript`) i pełna tabela są w `parser/src/ast.rs`.
+`HackerScript` → `hackerscript`) i pełna tabela są w `source-code/parser/src/parser_ast.h#`.
 
 Usunięte z API: `hpkg`, `anvil`, `hbuild`, `lpm`, `ulb` oraz `eiq` (zastąpione przez
 `cybersecurity-tools`). Ich użycie to błąd parsowania z odpowiednim komunikatem.
@@ -379,30 +379,69 @@ hl run skrypt.bc        # Uruchom .bc bezpośrednio
 [TIP]
 ====
 `hl run plik.hl` jest szybsze niż Ruby YJIT dla typowych skryptów systemowych
-dzięki lekkiemu bytecode i zero-overhead cache (bincode deserializacja).
+dzięki lekkiemu bytecode i zero-overhead cache (deserializacja .bc).
 ====
 
-== Struktura projektu (Cargo workspace)
+== Struktura projektu (H# + bit.io)
+
+Hacker Lang został przepisany z Rusta na *H#* (edycja 2026). Projekt jest budowany przez `bit`
+(`Bit.hk` w katalogu głównym to workspace), a zależności pochodzą z bit.io:
+
+[cols="1,3"]
+|===
+| Zależność (bit.io) | Rola w Hacker Lang
+
+| `colors`    | kolory terminala w CLI, REPL, prompt (zastępuje crate `colored`)
+| `nidus`     | diagnostyki w stylu miette: `╭─[plik:linia:kol]`, etykiety, help (zastępuje własny `DiagRenderer`)
+| `hlib`      | *hlib API* — wyszukiwanie, otwieranie, weryfikacja (`check_strict`), ekstrakcja i budowa archiwów `.hlib`; używane przez `# <hlib/...>`, `hl hlib ...` oraz do weryfikacji biblioteki JIT
+| `cranelift` | bindingi Cranelift (`cl_*`) dla JIT; lokalizowane i weryfikowane przez hlib API w `jit_engine`
+| `wasm`      | przeglądarka: DOM, zdarzenia — playground (`source-code/playground`)
+|===
 
 [source]
 ----
+Bit.hk                      -- workspace (hl, playground, docs)
+build.hl                    -- skrypt budowania (hl build.hl [-- playground])
 source-code/
-├── parser/    -- Lexer, Parser, AST, Gen, Shebang
-├── syntax/    -- Wersje składni: gen <..>, using <HackerOS V..>, take, not-default
-├── core/      -- Executor (tree-walk), Env, Quick Functions, Diagnostics
-├── compiler/  -- Bytecode compiler: AST → HlModule (.bc)
-│   ├── bytecode.rs   -- IR instrukcji (HlModule, Instruction, ConstPool)
-│   ├── lower.rs      -- Lowering AST → HlModule
-│   ├── optimize.rs   -- Optymalizator: constant folding, DCE, peephole
-│   ├── serialize.rs  -- Format .bc: magic + bincode
-│   └── cache.rs      -- Cache ~/.hackeros/hacker-lang/cache/
-├── jit/       -- JIT engine: interpreter bytecode + Cranelift hot-path
-│   ├── interpreter.rs -- Interpreter bytecode (cold path)
-│   ├── jit_engine.rs  -- Cranelift JIT (warm path, ≥50 wywołań)
-│   ├── runtime.rs     -- RuntimeState, RtVal
-│   └── runner.rs      -- Główny entry point: run_hl_file / run_bc_file
-├── shell/     -- REPL, Shell, Completion, Prompt
-└── cli/       -- Binarka `hl` (clap)
+├── cli/          -- pakiet `hl`: Bit.hk, main.h#, cli_{main,ast,hlib}.h#
+├── compiler/     -- AST → .bc (compiler_*)
+├── core/         -- env, exec, quick, libs, diagnostyki, config (core_*)
+├── coreutils/    -- narzędzia `/>`
+├── hlib/         -- core_hlib.h#
+├── jit/          -- VM + Cranelift (jit_*)
+├── parser/       -- lexer, parser, AST, gen (parser_*)
+├── shell/        -- REPL
+├── syntax/       -- using <HackerOS V..>, take, not-default
+├── playground/             -- ← playground/ (H# → WebAssembly, biblioteka `wasm`)
+├── docs/                   -- hl-docs (TUI) — już w H#, bez zmian
+└── hlh.hl                  -- tłumacz/generator dokumentacji — bez zmian
+tests/                      -- testy .hl (bez zmian) + stubs/cranelift-stub (test logiki JIT bez Cranelift)
+main-libs/                  -- biblioteki standardowe .hl (bez zmian)
+----
+
+=== Czym różni się wersja H# od wersji Rust
+
+* *Wykonanie procesów* — libc `system()` przez `extern static [c]` (zachowuje stdout/stderr i kod wyjścia);
+  przechwytywanie przez plik tymczasowy.
+* *Format `.bc`* — `HLBC` v4: zamiast bincode zapis tekstowy linia-po-linii (shebang `#!/usr/bin/env -S /usr/bin/hl run`
+  zachowany). Pliki `.bc` z wersji Rust nie są wczytywane — przekompiluj `hl compile`.
+* *Archiwa `.hlib` Hacker Lang* — artefakt `ast` zawiera źródło `.hl` (zamiast serde-JSON AST); cała obsługa formatu,
+  weryfikacja i podpisy Ed25519 idą przez hlib API.
+* *JIT* — Cranelift z bit.io nie udostępnia operacji pamięciowych, więc natywnie kompilowane są czyste pętle numeryczne
+  (trace ≥ 50 iteracji, `HL_JIT_TRACE_THRESHOLD`); reszta idzie przez interpreter bytecode. Stan JIT: `hl jit-info`.
+* *Goroutines* — `std` edycji 2026 nie ma wątków: `:*` wykonuje się synchronicznie w kopii środowiska.
+* *Arena* — liczniki bump-pointer (statystyki z `HL_DEBUG=1`), bez surowego `alloc`.
+* *Edycja linii REPL* — `bash read -e` (readline + historia `~/.hl_history`) zamiast rustyline.
+* *Parsowanie CLI* — ręczne (bez clap): `hl run [--jit] plik [-- args]`, `hl -c 'kod'`, itd.
+
+=== Budowanie
+
+[source,bash]
+----
+bit build                    # buduje source-code/cli  → source-code/cli/cache/build/release/hl
+bit build --target wasm      # playground (w source-code/playground) → build/hl-playground.{js,wasm}
+hl build.hl                  # to samo przez skrypt HL
+hl run --jit plik.hl         # VM + JIT; `hl jit-info` pokazuje stan Cranelift/hlib
 ----
 
 == Manager pakietów `bit`
@@ -434,7 +473,7 @@ Wariant 2 — build (kompilowany):
   main.hl         ← kod źródłowy
   .cache/
 
-Wariant 3 — source-code/ (rust-like):
+Wariant 3 — source-code/ (jak w Rust/H#):
   source-code/    ← katalog z kodem źródłowym
   build.hl        ← konfiguracja budowania
   .cache/
