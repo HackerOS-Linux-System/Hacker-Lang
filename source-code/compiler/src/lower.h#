@@ -1,0 +1,502 @@
+using "2026"
+;; compiler_lower — AST → bytecode (port compiler/src/lower.rs).
+use "std -> strings" from "str"
+use "std -> conv" from "conv"
+mod parser_ast
+mod compiler_bytecode
+
+struct Lw is
+    pub m: compiler_bytecode::Module
+    pub reg: int
+end
+
+fn alloc_reg(l: Lw) -> int is
+    let r: int = l.reg
+    if l.reg < 65536 is l.reg += 1 end
+    return r
+end
+
+fn emit(l: Lw, i: compiler_bytecode::Insn) is
+    l.m.insns.push(i)
+end
+
+fn ins(op: compiler_bytecode::Op, a: int, b: int, c: int, d: int) -> compiler_bytecode::Insn is
+    return compiler_bytecode::insn(op, a, b, c, d)
+end
+
+fn cur(l: Lw) -> int is
+    return l.m.insns.len()
+end
+
+fn jump_ph(l: Lw, has_cond: bool, cond: int) -> int is
+    let off: int = cur(l)
+    if has_cond is emit(l, ins(compiler_bytecode::Op::JumpIfFalse, cond, 0, 0, 0))
+    else is emit(l, ins(compiler_bytecode::Op::Jump, 0, 0, 0, 0)) end
+    return off
+end
+
+fn patch(l: Lw, ph: int, target: int) is
+    let i: compiler_bytecode::Insn = l.m.insns[ph]
+    match i.op is
+        compiler_bytecode::Op::Jump => i.a = target
+        _ => i.b = target
+    end
+    l.m.insns[ph] = i
+end
+
+fn cs(l: Lw, s: string) -> int is
+    return compiler_bytecode::add_str(l.m, s)
+end
+
+fn load_str(l: Lw, s: string) -> int is
+    let dst: int = alloc_reg(l)
+    emit(l, ins(compiler_bytecode::Op::LoadStr, dst, cs(l, s), 0, 0))
+    return dst
+end
+
+fn load_num(l: Lw, n: f64) -> int is
+    let dst: int = alloc_reg(l)
+    emit(l, ins(compiler_bytecode::Op::LoadNum, dst, compiler_bytecode::add_num(l.m, n), 0, 0))
+    return dst
+end
+
+fn set_var(l: Lw, name: string, src: int) is
+    emit(l, ins(compiler_bytecode::Op::SetVar, cs(l, name), src, 0, 0))
+end
+
+fn cmd_mode(m: parser_ast::CommandMode) -> int is
+    match m is
+        parser_ast::CommandMode::Sudo => return compiler_bytecode::CM_SUDO
+        parser_ast::CommandMode::Isolated => return compiler_bytecode::CM_ISOLATED
+        parser_ast::CommandMode::IsolatedSudo => return compiler_bytecode::CM_ISOLATED_SUDO
+        parser_ast::CommandMode::WithVars => return compiler_bytecode::CM_WITHVARS
+        parser_ast::CommandMode::WithVarsSudo => return compiler_bytecode::CM_WITHVARS_SUDO
+        parser_ast::CommandMode::WithVarsIsolated => return compiler_bytecode::CM_WITHVARS_ISOLATED
+        _ => return compiler_bytecode::CM_PLAIN
+    end
+    return compiler_bytecode::CM_PLAIN
+end
+
+fn lower_part(l: Lw, p: parser_ast::StringPart) -> int is
+    match p is
+        parser_ast::StringPart::Literal(s) => return load_str(l, s)
+        parser_ast::StringPart::Var(name) => is
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, name), 0, 0))
+            let sd: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ToString, sd, dst, 0, 0))
+            return sd
+        end
+        parser_ast::StringPart::DynVar(inner) => is
+            let nr: int = lower_parts(l, inner)
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVarDyn, dst, nr, 0, 0))
+            let sd: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ToString, sd, dst, 0, 0))
+            return sd
+        end
+    end
+    return 0
+end
+
+fn lower_parts(l: Lw, parts: [parser_ast::StringPart]) -> int is
+    if parts.len() == 0 is return load_str(l, "") end
+    if parts.len() == 1 is return lower_part(l, parts[0]) end
+    let mut regs: [int] = []
+    for p in parts is regs.push(lower_part(l, p)) end
+    let dst: int = alloc_reg(l)
+    let i: compiler_bytecode::Insn = ins(compiler_bytecode::Op::Concat, dst, 0, 0, 0)
+    i.regs = regs
+    emit(l, i)
+    return dst
+end
+
+fn concat2(l: Lw, a: int, b: int) -> int is
+    let dst: int = alloc_reg(l)
+    let i: compiler_bytecode::Insn = ins(compiler_bytecode::Op::Concat, dst, 0, 0, 0)
+    i.regs = [a, b]
+    emit(l, i)
+    return dst
+end
+
+fn exec_plain(l: Lw, cmd_reg: int) -> int is
+    let dst: int = alloc_reg(l)
+    emit(l, ins(compiler_bytecode::Op::ExecCmd, cmd_reg, compiler_bytecode::CM_PLAIN, dst, 0))
+    return dst
+end
+
+;; ── arytmetyka ───────────────────────────────────────────────────────────────
+struct Split is
+    pub ok: bool
+    pub left: string
+    pub op: int
+    pub right: string
+end
+
+fn find_split(e: string) -> Split is
+    let none: Split = Split { ok: false, left: "", op: 0, right: "" }
+    let mut depth: int = 0
+    let mut i: int = e.len() - 1
+    while i >= 0 is
+        let c: int = byte_at(e, i)
+        if c == 41 is depth += 1
+        elsif c == 40 is depth -= 1
+        elsif (c == 43 || c == 45) && depth == 0 && i > 0 is
+            return Split { ok: true, left: str::slice(e, 0, i), op: c, right: str::slice(e, i + 1, e.len()) }
+        end
+        i -= 1
+    end
+    depth = 0
+    i = e.len() - 1
+    while i >= 0 is
+        let c: int = byte_at(e, i)
+        if c == 41 is depth += 1
+        elsif c == 40 is depth -= 1
+        elsif (c == 42 || c == 47 || c == 37) && depth == 0 is
+            return Split { ok: true, left: str::slice(e, 0, i), op: c, right: str::slice(e, i + 1, e.len()) }
+        end
+        i -= 1
+    end
+    return none
+end
+
+;; -1 gdy wyrażenia nie da się skompilować do bytecode'u arytmetycznego
+fn try_arith(l: Lw, expr0: string) -> int is
+    let e: string = str::trim(expr0)
+    if parser_ast::is_float_str(e) is return load_num(l, conv::str_to_float(e)) end
+    if e.starts_with("@") is
+        let rest: string = str::slice(e, 1, e.len())
+        let mut ok: bool = rest.len() > 0
+        let mut i: int = 0
+        while i < rest.len() is
+            let c: int = byte_at(rest, i)
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c >= 128) is ok = false end
+            i += 1
+        end
+        if ok is
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, rest), 0, 0))
+            let nd: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ToNumber, nd, dst, 0, 0))
+            return nd
+        end
+    end
+    if e.starts_with("(") && e.ends_with(")") is return try_arith(l, str::slice(e, 1, e.len() - 1)) end
+    let sp: Split = find_split(e)
+    if sp.ok is
+        let a: int = try_arith(l, sp.left)
+        if a < 0 is return -1 end
+        let b: int = try_arith(l, sp.right)
+        if b < 0 is return -1 end
+        let dst: int = alloc_reg(l)
+        let mut op: compiler_bytecode::Op = compiler_bytecode::Op::Add
+        if sp.op == 45 is op = compiler_bytecode::Op::Sub
+        elsif sp.op == 42 is op = compiler_bytecode::Op::Mul
+        elsif sp.op == 47 is op = compiler_bytecode::Op::Div
+        elsif sp.op == 37 is op = compiler_bytecode::Op::Mod end
+        emit(l, ins(op, dst, a, b, 0))
+        return dst
+    end
+    return -1
+end
+
+fn lower_arith(l: Lw, expr: string) -> int is
+    let r: int = try_arith(l, str::trim(expr))
+    if r >= 0 is return r end
+    return load_str(l, str::trim(expr))
+end
+
+fn lower_var_value(l: Lw, v: parser_ast::VarValue) -> int is
+    match v is
+        parser_ast::VarValue::VString(s) => return load_str(l, s)
+        parser_ast::VarValue::VInt(n) => return load_num(l, n + 0.0)
+        parser_ast::VarValue::VFloat(n) => return load_num(l, n)
+        parser_ast::VarValue::VNumber(n) => return load_num(l, n)
+        parser_ast::VarValue::VBool(b) => is
+            let dst: int = alloc_reg(l)
+            let mut x: int = 0
+            if b is x = 1 end
+            emit(l, ins(compiler_bytecode::Op::LoadBool, dst, x, 0, 0))
+            return dst
+        end
+        parser_ast::VarValue::VInterpolated(p) => return lower_parts(l, p)
+        parser_ast::VarValue::VArithmetic(e) => return lower_arith(l, e)
+        parser_ast::VarValue::VCmdOutput(cmd) => is
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(cmd))
+            let ec: int = alloc_reg(l)
+            let out: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCapture, cr, compiler_bytecode::CM_PLAIN, ec, out))
+            return out
+        end
+        _ => return load_str(l, "")
+    end
+    return load_str(l, "")
+end
+
+fn lower_nodes(l: Lw, nodes: [parser_ast::Node]) is
+    for n in nodes is lower_node(l, n) end
+end
+
+fn last_exit(l: Lw, src: int) is
+    set_var(l, "_last_exit_code", src)
+end
+
+fn lower_node(l: Lw, node: parser_ast::Node) is
+    match node is
+        parser_ast::Node::Print(parts) => is
+            let d: int = lower_parts(l, parts)
+            emit(l, ins(compiler_bytecode::Op::Print, d, 0, 0, 0))
+        end
+        parser_ast::Node::VarDecl(name, _, value) => is
+            let src: int = lower_var_value(l, value)
+            set_var(l, name, src)
+        end
+        parser_ast::Node::VarRef(name) => is
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, name), 0, 0))
+            emit(l, ins(compiler_bytecode::Op::Print, dst, 0, 0, 0))
+        end
+        parser_ast::Node::Export(name, value) => is
+            let mut src: int = 0
+            match value is
+                parser_ast::ExportValue::ExpSingle(parts) => src = lower_parts(l, parts)
+                parser_ast::ExportValue::ExpList(items) => is
+                    let mut regs: [int] = []
+                    for p in items is regs.push(lower_parts(l, p)) end
+                    let sep: int = load_str(l, ":")
+                    let dst: int = alloc_reg(l)
+                    let mut all: [int] = []
+                    let mut i: int = 0
+                    while i < regs.len() is
+                        if i > 0 is all.push(sep) end
+                        all.push(regs[i])
+                        i += 1
+                    end
+                    let ci: compiler_bytecode::Insn = ins(compiler_bytecode::Op::Concat, dst, 0, 0, 0)
+                    ci.regs = all
+                    emit(l, ci)
+                    src = dst
+                end
+            end
+            emit(l, ins(compiler_bytecode::Op::SetEnv, cs(l, name), src, 0, 0))
+        end
+        parser_ast::Node::Arithmetic(expr, assign) => is
+            let d: int = lower_arith(l, expr)
+            if assign != "" is set_var(l, assign, d) else is emit(l, ins(compiler_bytecode::Op::Print, d, 0, 0, 0)) end
+        end
+        parser_ast::Node::Command(raw, mode, _) => is
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(raw))
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCmd, cr, cmd_mode(mode), dst, 0))
+            last_exit(l, dst)
+        end
+        parser_ast::Node::PipeToVar(command, mode, var_name) => is
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(command))
+            let ec: int = alloc_reg(l)
+            let out: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCapture, cr, cmd_mode(mode), ec, out))
+            set_var(l, var_name, out)
+            last_exit(l, ec)
+        end
+        parser_ast::Node::Conditional(cond, body) => is
+            let lec: int = alloc_reg(l)
+            let le_idx: int = cs(l, "_last_exit_code")
+            emit(l, ins(compiler_bytecode::Op::GetVar, lec, le_idx, 0, 0))
+            let zero: int = load_num(l, 0.0)
+            let cr: int = alloc_reg(l)
+            match cond is
+                parser_ast::ConditionKind::CondOk => emit(l, ins(compiler_bytecode::Op::CmpEq, cr, lec, zero, 0))
+                parser_ast::ConditionKind::CondErr => emit(l, ins(compiler_bytecode::Op::CmpNe, cr, lec, zero, 0))
+            end
+            let ph: int = jump_ph(l, true, cr)
+            lower_nodes(l, body)
+            patch(l, ph, cur(l))
+            emit(l, ins(compiler_bytecode::Op::SetVar, le_idx, lec, 0, 0))
+        end
+        parser_ast::Node::ForIn(var, iterable, body) => is
+            let src: int = lower_parts(l, iterable)
+            let it: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ForInStart, it, src, 0, 0))
+            let start: int = cur(l)
+            let item: int = alloc_reg(l)
+            let end_ph: int = cur(l)
+            emit(l, ins(compiler_bytecode::Op::ForInNext, it, item, 0, 0))
+            set_var(l, var, item)
+            lower_nodes(l, body)
+            emit(l, ins(compiler_bytecode::Op::Jump, start, 0, 0, 0))
+            let ni: compiler_bytecode::Insn = l.m.insns[end_ph]
+            ni.c = cur(l)
+            l.m.insns[end_ph] = ni
+        end
+        parser_ast::Node::WhileLoop(cond, body) => is
+            let start: int = cur(l)
+            let cr: int = lower_parts(l, cond)
+            let br: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::Truthy, br, cr, 0, 0))
+            let ph: int = jump_ph(l, true, br)
+            lower_nodes(l, body)
+            emit(l, ins(compiler_bytecode::Op::Jump, start, 0, 0, 0))
+            patch(l, ph, cur(l))
+        end
+        parser_ast::Node::MatchExpr(subject, arms) => is
+            let sr: int = lower_parts(l, subject)
+            let mut exits: [int] = []
+            for arm in arms is
+                if str::trim(arm.pattern) == "*" is continue end
+                let pr: int = load_str(l, str::trim(arm.pattern))
+                let mr: int = alloc_reg(l)
+                emit(l, ins(compiler_bytecode::Op::CmpEq, mr, sr, pr, 0))
+                let skip: int = jump_ph(l, true, mr)
+                lower_nodes(l, arm.body)
+                exits.push(cur(l))
+                emit(l, ins(compiler_bytecode::Op::Jump, 0, 0, 0, 0))
+                patch(l, skip, cur(l))
+            end
+            for arm in arms is
+                if str::trim(arm.pattern) == "*" is lower_nodes(l, arm.body) end
+            end
+            let after: int = cur(l)
+            for off in exits is patch(l, off, after) end
+        end
+        parser_ast::Node::FuncDef(name, body) => is
+            let skip: int = jump_ph(l, false, 0)
+            let start: int = cur(l)
+            lower_nodes(l, body)
+            emit(l, ins(compiler_bytecode::Op::Return, -1, 0, 0, 0))
+            let end_: int = cur(l)
+            patch(l, skip, end_)
+            l.m.funcs.push(compiler_bytecode::FuncEntry { name: name, start: start, count: end_ - start })
+        end
+        parser_ast::Node::FuncCall(name) => emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, name), 0, 0, 0))
+        parser_ast::Node::QuickCall(name, args) => is
+            let ar: int = lower_parts(l, args)
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::CallQuick, cs(l, name), ar, dst, 1))
+        end
+        parser_ast::Node::BuiltinCmd(raw) => is
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(raw))
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCmd, cr, compiler_bytecode::CM_BUILTIN, dst, 0))
+            last_exit(l, dst)
+        end
+        parser_ast::Node::BuiltinPipeToVar(raw, var_name) => is
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(raw))
+            let ec: int = alloc_reg(l)
+            let out: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCapture, cr, compiler_bytecode::CM_BUILTIN, ec, out))
+            set_var(l, var_name, out)
+            last_exit(l, ec)
+        end
+        parser_ast::Node::QuickPipeToVar(name, args, var_name) => is
+            let ar: int = lower_parts(l, args)
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::CallQuick, cs(l, name), ar, dst, 0))
+            set_var(l, var_name, dst)
+        end
+        parser_ast::Node::HackerOsApi(tool, args) => is
+            let ar: int = lower_parts(l, args)
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::HackerOsCall, cs(l, tool.binary), ar, dst, 0))
+        end
+        parser_ast::Node::RepeatN(count, body) => is
+            if count <= 4 is
+                let mut i: int = 0
+                while i < count is
+                    lower_nodes(l, body)
+                    i += 1
+                end
+            else is
+                let counter: int = load_num(l, 0.0)
+                let limit: int = load_num(l, count + 0.0)
+                let start: int = cur(l)
+                let cmp: int = alloc_reg(l)
+                emit(l, ins(compiler_bytecode::Op::CmpLt, cmp, counter, limit, 0))
+                let ph: int = jump_ph(l, true, cmp)
+                lower_nodes(l, body)
+                let one: int = load_num(l, 1.0)
+                emit(l, ins(compiler_bytecode::Op::Add, counter, counter, one, 0))
+                emit(l, ins(compiler_bytecode::Op::Jump, start, 0, 0, 0))
+                patch(l, ph, cur(l))
+            end
+        end
+        parser_ast::Node::HshCommand(raw) => is
+            let inner: int = lower_parts(l, parser_ast::parse_string_parts(raw))
+            let pre: int = load_str(l, "hsh -c ")
+            let dst: int = exec_plain(l, concat2(l, pre, inner))
+            last_exit(l, dst)
+        end
+        parser_ast::Node::Background(raw) => is
+            let inner: int = lower_parts(l, parser_ast::parse_string_parts(raw))
+            let pre: int = load_str(l, "& ")
+            exec_plain(l, concat2(l, pre, inner))
+        end
+        parser_ast::Node::FileImport(path, _) => is
+            let inner: int = lower_parts(l, parser_ast::parse_string_parts(path))
+            let pre: int = load_str(l, "__hl_import__ ")
+            exec_plain(l, concat2(l, pre, inner))
+        end
+        parser_ast::Node::DirImport(path) => is
+            exec_plain(l, load_str(l, "__hl_dirimport__ " + path))
+        end
+        parser_ast::Node::Goroutine(_, body) => lower_nodes(l, body)
+        parser_ast::Node::Channel(name) => is
+            let r: int = load_str(l, "")
+            set_var(l, "__chan_" + name, r)
+        end
+        parser_ast::Node::ChannelOp(name) => is
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, "__chan_" + name), 0, 0))
+            emit(l, ins(compiler_bytecode::Op::Print, dst, 0, 0, 0))
+        end
+        parser_ast::Node::Block(nodes) => lower_nodes(l, nodes)
+        parser_ast::Node::ArenaFuncDef(name, _, body) => is
+            let skip: int = jump_ph(l, false, 0)
+            let start: int = cur(l)
+            lower_nodes(l, body)
+            emit(l, ins(compiler_bytecode::Op::Return, -1, 0, 0, 0))
+            let end_: int = cur(l)
+            patch(l, skip, end_)
+            l.m.funcs.push(compiler_bytecode::FuncEntry { name: "__arena__" + name, start: start, count: end_ - start })
+        end
+        parser_ast::Node::ArenaFuncCall(name, args) => is
+            let ar: int = lower_parts(l, args)
+            set_var(l, "_arena_args", ar)
+            emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, "__arena__" + name), 0, 0, 0))
+        end
+        parser_ast::Node::ExternDef(file, rt, body) => is
+            lower_nodes(l, body)
+            let cr: int = load_str(l, "__extern__:" + runtime_name(rt) + ":" + file)
+            let ec: int = alloc_reg(l)
+            let out: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ExecCapture, cr, compiler_bytecode::CM_PLAIN, ec, out))
+            set_var(l, "_extern_exit", ec)
+            set_var(l, "_extern_result", out)
+        end
+        _ => is
+            ;; komentarze, /> (tylko runtime), # import, // zależności — brak kodu
+            alloc_noop()
+        end
+    end
+end
+
+fn alloc_noop() is
+end
+
+fn runtime_name(r: parser_ast::ExternRuntime) -> string is
+    match r is
+        parser_ast::ExternRuntime::RtShell => return "shell"
+        parser_ast::ExternRuntime::RtPython => return "python"
+        parser_ast::ExternRuntime::RtJava => return "java"
+        parser_ast::ExternRuntime::RtElf => return "elf"
+        parser_ast::ExternRuntime::RtSo => return "so"
+    end
+    return "elf"
+end
+
+pub fn lower_ast(nodes: [parser_ast::Node], source_path: string, gen: int) -> compiler_bytecode::Module is
+    let l: Lw = Lw { m: compiler_bytecode::module_new(source_path, gen), reg: 0 }
+    lower_nodes(l, nodes)
+    emit(l, ins(compiler_bytecode::Op::Return, -1, 0, 0, 0))
+    l.m.main_regs = l.reg
+    return l.m
+end
