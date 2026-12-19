@@ -1,0 +1,50 @@
+using "2026"
+;; core_arena — księgowanie areny (port core/src/arena.rs). H# nie wystawia surowego
+;; `alloc`, a pamięcią napisów zarządza runtime, więc arena jest licznikiem bump-pointer
+;; z tą samą semantyką pojemności/przepełnienia i statystykami co wersja Rust.
+mod parser_ast
+
+struct Arena is
+    pub capacity: int
+    pub used: int
+    pub alloc_count: int
+    pub overflowed: bool
+end
+
+pub fn arena_new(size: int) -> Arena is
+    let mut s: int = size
+    if s < 64 is s = 64 end
+    return Arena { capacity: s, used: 0, alloc_count: 0, overflowed: false }
+end
+
+;; true = zmieściło się w arenie; false = przepełnienie (fallback do heap)
+pub fn arena_alloc(a: Arena, size: int, align: int) -> bool is
+    a.alloc_count += 1
+    let aligned: int = ((a.used + align - 1) / align) * align
+    let next: int = aligned + size
+    if next > a.capacity is
+        a.overflowed = true
+        return false
+    end
+    a.used = next
+    return true
+end
+
+pub fn arena_alloc_str(a: Arena, s: string) -> bool is
+    return arena_alloc(a, s.len() + 1, 1)
+end
+
+pub fn arena_remaining(a: Arena) -> int is
+    if a.capacity > a.used is return a.capacity - a.used end
+    return 0
+end
+
+pub fn arena_reset(a: Arena) is
+    a.used = 0
+end
+
+pub fn arena_stats(a: Arena) -> string is
+    let mut s: string = "arena: " + to_string(a.used) + "/" + to_string(a.capacity) + " bajtów, " + to_string(a.alloc_count) + " alokacji"
+    if a.overflowed is s = s + " [OVERFLOW→heap]" end
+    return s
+end
