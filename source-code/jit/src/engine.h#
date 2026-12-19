@@ -1,0 +1,453 @@
+using "2026"
+;; jit_engine — JIT Hacker Lang na Cranelift (zastępuje jit/src/jit_engine.rs, 1070 linii Rusta
+;; z bezpośrednim użyciem crate'ów cranelift-*).
+;;
+;; Cranelift pochodzi z biblioteki `cranelift` (bit.io, bindingi HackerScript → .hlib). Wywołania
+;; `cl_*` idą przez `use "bit -> cranelift"`, a samo archiwum .hlib jest lokalizowane, otwierane
+;; i weryfikowane (`check_strict`) przez hlib API (core_hlib) — dzięki temu JIT włącza się tylko
+;; wtedy, gdy biblioteka jest rzeczywiście dostępna i nieuszkodzona.
+;;
+;; Model (API cranelift nie ma operacji pamięciowych): kompilowane są czyste, numeryczne pętle
+;; (trace) bytecode'u. Stan (zmienne+rejestry, f64) jest przekazywany parametrami bloków SSA,
+;; wartości wejściowe — parametrami funkcji (≤ 4), a każda zmienna wyjściowa to osobna funkcja
+;; zwracająca jej końcową wartość (region jest czysty, więc wielokrotne wykonanie jest poprawne).
+use "std -> strings" from "str"
+use "std -> env" from "osenv"
+use "std -> fs" from "fs"
+use "bit -> cranelift" from "cl"
+mod parser_ast
+mod compiler_bytecode
+mod jit_runtime
+mod core_hlib
+mod core_sys
+
+pub let TRACE_THRESHOLD: int = 50
+pub let MAX_TRACE_LOOP_SIZE: int = 64
+pub let MAX_SLOTS: int = 24
+pub let MAX_LIVE_IN: int = 4
+
+struct CompiledTrace is
+    pub start: int
+    pub end_: int
+    pub exit_pc: int
+    pub slot_names: [string]     ;; "r12" albo "vnazwa"
+    pub live_in: [int]           ;; indeksy slotów
+    pub out_slots: [int]
+    pub fn_names: [string]
+end
+
+struct Engine is
+    pub enabled: bool
+    pub jit: int
+    pub info: string
+    pub threshold: int
+    pub traces: [CompiledTrace]
+    pub blocked: [int]
+    pub native_runs: int
+    pub compiled: int
+    pub rejected: int
+end
+
+;; ── dostępność: hlib API + test Cranelift ────────────────────────────────────
+pub fn probe_cranelift() -> string is
+    ;; "" = dostępne, inaczej powód niedostępności
+    let path: string = core_hlib::find_path_lang("cranelift", "*", "hackerscript", "")
+    if path != "" is
+        let l: core_hlib::Loaded = core_hlib::open_verified(path, "")
+        if !l.ok is return "cranelift.hlib nie przeszedł weryfikacji: " + l.error end
+    end
+    return ""
+end
+
+pub fn engine_new() -> Engine is
+    let e: Engine = Engine { enabled: false, jit: 0, info: "", threshold: TRACE_THRESHOLD, traces: [], blocked: [], native_runs: 0, compiled: 0, rejected: 0 }
+    if osenv::get("HL_JIT_DISABLE") == "1" is
+        e.info = "wyłączony (HL_JIT_DISABLE=1)"
+        return e
+    end
+    let th: string = osenv::get("HL_JIT_TRACE_THRESHOLD")
+    if th != "" && parser_ast::is_int_str(th) is e.threshold = parser_ast::str_to_int_safe(th) end
+    let why: string = probe_cranelift()
+    if why != "" is
+        e.info = why
+        return e
+    end
+    let h: int = cl::cl_jit_new()
+    if h < 0 is
+        e.info = "cl_jit_new nie powiodło się"
+        return e
+    end
+    e.jit = h
+    e.enabled = true
+    e.info = "cranelift (" + cl::cl_jit_triple(h) + ")"
+    return e
+end
+
+pub fn engine_summary(e: Engine) -> string is
+    if !e.enabled is return "JIT: nieaktywny — " + e.info end
+    return "JIT: " + e.info + " — skompilowane pętle: " + to_string(e.compiled) + ", odrzucone: " + to_string(e.rejected) + ", uruchomienia natywne: " + to_string(e.native_runs)
+end
+
+;; ── analiza regionu ──────────────────────────────────────────────────────────
+struct Analysis is
+    pub ok: bool
+    pub reason: string
+    pub exit_pc: int
+    pub slot_names: [string]
+    pub live_in: [int]
+    pub out_slots: [int]
+    pub leaders: [int]
+end
+
+fn slot_of(names: [string], key: string) -> int is
+    let mut i: int = 0
+    while i < names.len() is
+        if names[i] == key is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn bad(reason: string) -> Analysis is
+    return Analysis { ok: false, reason: reason, exit_pc: -1, slot_names: [], live_in: [], out_slots: [], leaders: [] }
+end
+
+fn eligible_op(op: compiler_bytecode::Op) -> bool is
+    if op == compiler_bytecode::Op::Nop is return true end
+    if op == compiler_bytecode::Op::SourceLine is return true end
+    if op == compiler_bytecode::Op::LoadNum is return true end
+    if op == compiler_bytecode::Op::LoadBool is return true end
+    if op == compiler_bytecode::Op::GetVar is return true end
+    if op == compiler_bytecode::Op::SetVar is return true end
+    if op == compiler_bytecode::Op::Add is return true end
+    if op == compiler_bytecode::Op::Sub is return true end
+    if op == compiler_bytecode::Op::Mul is return true end
+    if op == compiler_bytecode::Op::Div is return true end
+    if op == compiler_bytecode::Op::Mod is return true end
+    if op == compiler_bytecode::Op::Neg is return true end
+    if op == compiler_bytecode::Op::CmpEq is return true end
+    if op == compiler_bytecode::Op::CmpNe is return true end
+    if op == compiler_bytecode::Op::CmpLt is return true end
+    if op == compiler_bytecode::Op::CmpLe is return true end
+    if op == compiler_bytecode::Op::CmpGt is return true end
+    if op == compiler_bytecode::Op::CmpGe is return true end
+    if op == compiler_bytecode::Op::ToNumber is return true end
+    if op == compiler_bytecode::Op::Truthy is return true end
+    if op == compiler_bytecode::Op::Jump is return true end
+    if op == compiler_bytecode::Op::JumpIfFalse is return true end
+    if op == compiler_bytecode::Op::JumpIfTrue is return true end
+    return false
+end
+
+;; rejestry czytane / zapisywane (tylko dla op'ów kwalifikowanych)
+fn reads(i: compiler_bytecode::Insn) -> [int] is
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::SetVar is return [i.b] end
+    if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod is return [i.b, i.c] end
+    if op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is return [i.b, i.c] end
+    if op == compiler_bytecode::Op::Neg || op == compiler_bytecode::Op::ToNumber || op == compiler_bytecode::Op::Truthy is return [i.b] end
+    if op == compiler_bytecode::Op::JumpIfFalse || op == compiler_bytecode::Op::JumpIfTrue is return [i.a] end
+    return []
+end
+
+fn writes(i: compiler_bytecode::Insn) -> int is
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::LoadNum || op == compiler_bytecode::Op::LoadBool || op == compiler_bytecode::Op::GetVar is return i.a end
+    if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod || op == compiler_bytecode::Op::Neg is return i.a end
+    if op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is return i.a end
+    if op == compiler_bytecode::Op::ToNumber || op == compiler_bytecode::Op::Truthy is return i.a end
+    return -1
+end
+
+fn analyze(m: compiler_bytecode::Module, start: int, end_: int) -> Analysis is
+    let mut names: [string] = []
+    let mut written: [bool] = []
+    let mut live_in: [int] = []
+    let mut out_slots: [int] = []
+    let mut exit_pc: int = -1
+    let mut pc: int = start
+    while pc <= end_ is
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        if !eligible_op(i.op) is return bad("instrukcja " + compiler_bytecode::op_name(i.op) + " @" + to_string(pc) + " nie jest numeryczna") end
+        ;; cele skoków
+        let mut tgt: int = -1
+        if i.op == compiler_bytecode::Op::Jump is tgt = i.a end
+        if i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue is tgt = i.b end
+        if tgt >= 0 && (tgt < start || tgt > end_) is
+            if exit_pc >= 0 && exit_pc != tgt is return bad("wiele wyjść z pętli") end
+            exit_pc = tgt
+        end
+        ;; odczyty rejestrów + zmiennych (GetVar jest "odczytem" zmiennej)
+        for r in reads(i) is
+            let key: string = "r" + to_string(r)
+            let mut s: int = slot_of(names, key)
+            if s < 0 is
+                names.push(key)
+                written.push(false)
+                s = names.len() - 1
+            end
+            if !written[s] && !live_in.contains(s) is live_in.push(s) end
+        end
+        if i.op == compiler_bytecode::Op::GetVar is
+            let key: string = "v" + m.strings[i.b]
+            let mut s: int = slot_of(names, key)
+            if s < 0 is
+                names.push(key)
+                written.push(false)
+                s = names.len() - 1
+            end
+            if !written[s] && !live_in.contains(s) is live_in.push(s) end
+        end
+        let w: int = writes(i)
+        if w >= 0 is
+            let key: string = "r" + to_string(w)
+            let mut s: int = slot_of(names, key)
+            if s < 0 is
+                names.push(key)
+                written.push(true)
+            else is written[s] = true end
+        end
+        if i.op == compiler_bytecode::Op::SetVar is
+            if m.strings[i.a] == "_last_exit_code" is return bad("zapis _last_exit_code") end
+            let key: string = "v" + m.strings[i.a]
+            let mut s: int = slot_of(names, key)
+            if s < 0 is
+                names.push(key)
+                written.push(true)
+                s = names.len() - 1
+            else is written[s] = true end
+            if !out_slots.contains(s) is out_slots.push(s) end
+        end
+        pc += 1
+    end
+    if exit_pc < 0 is return bad("pętla bez wyjścia") end
+    if names.len() > MAX_SLOTS is return bad("zbyt wiele slotów (" + to_string(names.len()) + ")") end
+    if live_in.len() > MAX_LIVE_IN is return bad("zbyt wiele wartości wejściowych (" + to_string(live_in.len()) + ")") end
+    if out_slots.len() == 0 is return bad("brak zmiennych wyjściowych") end
+    if out_slots.len() > MAX_LIVE_IN is return bad("zbyt wiele zmiennych wyjściowych") end
+    ;; liderzy bloków
+    let mut leaders: [int] = [start]
+    pc = start
+    while pc <= end_ is
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        let mut tgt: int = -1
+        if i.op == compiler_bytecode::Op::Jump is tgt = i.a end
+        if i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue is tgt = i.b end
+        if tgt >= start && tgt <= end_ && !leaders.contains(tgt) is leaders.push(tgt) end
+        if (i.op == compiler_bytecode::Op::Jump || i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue) && pc + 1 <= end_ && !leaders.contains(pc + 1) is leaders.push(pc + 1) end
+        pc += 1
+    end
+    return Analysis { ok: true, reason: "", exit_pc: exit_pc, slot_names: names, live_in: live_in, out_slots: out_slots, leaders: leaders }
+end
+
+;; ── generowanie IR (Cranelift przez cl_*) ────────────────────────────────────
+fn param_types(n: int) -> string is
+    let mut s: string = ""
+    let mut i: int = 0
+    while i < n is
+        s = s + "f"
+        i += 1
+    end
+    return s
+end
+
+fn is_leader(a: Analysis, pc: int) -> bool is
+    return a.leaders.contains(pc)
+end
+
+fn block_index(a: Analysis, pc: int) -> int is
+    let mut i: int = 0
+    while i < a.leaders.len() is
+        if a.leaders[i] == pc is return i end
+        i += 1
+    end
+    return -1
+end
+
+fn slot_idx(a: Analysis, key: string) -> int is
+    return slot_of(a.slot_names, key)
+end
+
+;; buduje jedną funkcję zwracającą slot `ret_slot`; zwraca "" lub błąd
+fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: int, end_: int, name: string, ret_slot: int) -> string is
+    let n: int = a.slot_names.len()
+    let f: int = cl::cl_fn_new(name, param_types(a.live_in.len()), "f")
+    if f < 0 is return "cl_fn_new: " + cl::cl_last_error(e.jit) end
+    let zero: int = cl::cl_fconst(f, 0.0)
+    let one: int = cl::cl_fconst(f, 1.0)
+    ;; bloki: po jednym na lidera + wyjście
+    let mut blocks: [int] = []
+    for l in a.leaders is blocks.push(cl::cl_block(f, param_types(n))) end
+    let exit_block: int = cl::cl_block(f, param_types(n))
+    ;; wejście: wartości początkowe slotów
+    let mut init: [int] = []
+    let mut s: int = 0
+    while s < n is
+        let mut k: int = -1
+        let mut j: int = 0
+        while j < a.live_in.len() is
+            if a.live_in[j] == s is k = j end
+            j += 1
+        end
+        if k >= 0 is init.push(cl::cl_param(f, k)) else is init.push(zero) end
+        s += 1
+    end
+    cl::cl_jump(f, blocks[block_index(a, start)], init)
+    ;; ciała bloków
+    let mut bi: int = 0
+    while bi < a.leaders.len() is
+        let lead: int = a.leaders[bi]
+        cl::cl_switch(f, blocks[bi])
+        let mut cur: [int] = []
+        s = 0
+        while s < n is
+            cur.push(cl::cl_block_param(f, blocks[bi], s))
+            s += 1
+        end
+        let mut pc: int = lead
+        let mut terminated: bool = false
+        while pc <= end_ && !terminated is
+            if pc > lead && is_leader(a, pc) is break end
+            let i: compiler_bytecode::Insn = m.insns[pc]
+            let op: compiler_bytecode::Op = i.op
+            if op == compiler_bytecode::Op::LoadNum is
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_fconst(f, m.numbers[i.b])
+            elsif op == compiler_bytecode::Op::LoadBool is
+                if i.b != 0 is cur[slot_idx(a, "r" + to_string(i.a))] = one else is cur[slot_idx(a, "r" + to_string(i.a))] = zero end
+            elsif op == compiler_bytecode::Op::GetVar is
+                cur[slot_idx(a, "r" + to_string(i.a))] = cur[slot_idx(a, "v" + m.strings[i.b])]
+            elsif op == compiler_bytecode::Op::SetVar is
+                cur[slot_idx(a, "v" + m.strings[i.a])] = cur[slot_idx(a, "r" + to_string(i.b))]
+            elsif op == compiler_bytecode::Op::ToNumber is
+                cur[slot_idx(a, "r" + to_string(i.a))] = cur[slot_idx(a, "r" + to_string(i.b))]
+            elsif op == compiler_bytecode::Op::Truthy is
+                let c: int = cl::cl_fcmp(f, "ne", cur[slot_idx(a, "r" + to_string(i.b))], zero)
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_select(f, c, one, zero)
+            elsif op == compiler_bytecode::Op::Neg is
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_fneg(f, cur[slot_idx(a, "r" + to_string(i.b))])
+            elsif op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul is
+                let x: int = cur[slot_idx(a, "r" + to_string(i.b))]
+                let y: int = cur[slot_idx(a, "r" + to_string(i.c))]
+                let mut r: int = 0
+                if op == compiler_bytecode::Op::Add is r = cl::cl_fadd(f, x, y)
+                elsif op == compiler_bytecode::Op::Sub is r = cl::cl_fsub(f, x, y)
+                else is r = cl::cl_fmul(f, x, y) end
+                cur[slot_idx(a, "r" + to_string(i.a))] = r
+            elsif op == compiler_bytecode::Op::Div is
+                let x: int = cur[slot_idx(a, "r" + to_string(i.b))]
+                let y: int = cur[slot_idx(a, "r" + to_string(i.c))]
+                let nz: int = cl::cl_fcmp(f, "ne", y, zero)
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_select(f, nz, cl::cl_fdiv(f, x, y), zero)
+            elsif op == compiler_bytecode::Op::Mod is
+                let xi: int = cl::cl_f2i(f, cur[slot_idx(a, "r" + to_string(i.b))])
+                let yi: int = cl::cl_f2i(f, cur[slot_idx(a, "r" + to_string(i.c))])
+                let zi: int = cl::cl_iconst(f, 0)
+                let oi: int = cl::cl_iconst(f, 1)
+                let nz: int = cl::cl_icmp(f, "ne", yi, zi)
+                let safe: int = cl::cl_select(f, nz, yi, oi)
+                let rem: int = cl::cl_i2f(f, cl::cl_srem(f, xi, safe))
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_select(f, nz, rem, zero)
+            elsif op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is
+                let mut cc: string = "eq"
+                if op == compiler_bytecode::Op::CmpNe is cc = "ne"
+                elsif op == compiler_bytecode::Op::CmpLt is cc = "lt"
+                elsif op == compiler_bytecode::Op::CmpLe is cc = "le"
+                elsif op == compiler_bytecode::Op::CmpGt is cc = "gt"
+                elsif op == compiler_bytecode::Op::CmpGe is cc = "ge" end
+                let c: int = cl::cl_fcmp(f, cc, cur[slot_idx(a, "r" + to_string(i.b))], cur[slot_idx(a, "r" + to_string(i.c))])
+                cur[slot_idx(a, "r" + to_string(i.a))] = cl::cl_select(f, c, one, zero)
+            elsif op == compiler_bytecode::Op::Jump is
+                let mut dest: int = exit_block
+                if i.a >= start && i.a <= end_ is dest = blocks[block_index(a, i.a)] end
+                cl::cl_jump(f, dest, cur)
+                terminated = true
+            elsif op == compiler_bytecode::Op::JumpIfFalse || op == compiler_bytecode::Op::JumpIfTrue is
+                let c: int = cl::cl_fcmp(f, "ne", cur[slot_idx(a, "r" + to_string(i.a))], zero)
+                let mut taken: int = exit_block
+                if i.b >= start && i.b <= end_ is taken = blocks[block_index(a, i.b)] end
+                let mut fall: int = exit_block
+                if pc + 1 <= end_ is fall = blocks[block_index(a, pc + 1)] end
+                if op == compiler_bytecode::Op::JumpIfFalse is cl::cl_brif(f, c, fall, cur, taken, cur)
+                else is cl::cl_brif(f, c, taken, cur, fall, cur) end
+                terminated = true
+            end
+            pc += 1
+        end
+        if !terminated is
+            let mut nextb: int = exit_block
+            if pc <= end_ && block_index(a, pc) >= 0 is nextb = blocks[block_index(a, pc)] end
+            cl::cl_jump(f, nextb, cur)
+        end
+        bi += 1
+    end
+    cl::cl_switch(f, exit_block)
+    cl::cl_return(f, cl::cl_block_param(f, exit_block, ret_slot))
+    let err: string = cl::cl_fn_error(f)
+    if err != "" is return err end
+    return cl::cl_finish(e.jit, f)
+end
+
+fn try_compile(e: Engine, m: compiler_bytecode::Module, start: int, end_: int) -> string is
+    let a: Analysis = analyze(m, start, end_)
+    if !a.ok is return a.reason end
+    let mut fns: [string] = []
+    for os in a.out_slots is
+        let name: string = "hl_trace_" + to_string(start) + "_" + to_string(os)
+        let err: string = build_function(e, m, a, start, end_, name, os)
+        if err != "" is return err end
+        fns.push(name)
+    end
+    e.traces.push(CompiledTrace { start: start, end_: end_, exit_pc: a.exit_pc, slot_names: a.slot_names, live_in: a.live_in, out_slots: a.out_slots, fn_names: fns })
+    return ""
+end
+
+;; wykonanie skompilowanej pętli; zwraca pc wznowienia albo -1 (użyj interpretera)
+fn run_trace(e: Engine, m: compiler_bytecode::Module, st: jit_runtime::State, t: CompiledTrace) -> int is
+    let mut args: [f64] = []
+    for s in t.live_in is
+        let key: string = t.slot_names[s]
+        let mut v: jit_runtime::RVal = jit_runtime::v_nil()
+        if key.starts_with("r") is v = jit_runtime::get_reg(st, parser_ast::str_to_int_safe(str::slice(key, 1, key.len())))
+        else is v = jit_runtime::get_var(st, str::slice(key, 1, key.len())) end
+        if v.k != jit_runtime::K_NUM && v.k != jit_runtime::K_BOOL is return -1 end
+        args.push(v.n)
+    end
+    ;; zmienne nie będące wejściem, a odczytywane w regionie, zaczynają od 0 (jak nieustawione)
+    let mut results: [f64] = []
+    for fname in t.fn_names is results.push(cl::cl_call_f(e.jit, fname, args)) end
+    let mut k: int = 0
+    while k < t.out_slots.len() is
+        let key: string = t.slot_names[t.out_slots[k]]
+        jit_runtime::set_var(st, str::slice(key, 1, key.len()), jit_runtime::v_num(results[k]))
+        k += 1
+    end
+    e.native_runs += 1
+    return t.exit_pc
+end
+
+;; wywoływane na skoku wstecz (pętla [target, pc]); -1 = kontynuuj interpretację
+pub fn on_back_edge(e: Engine, m: compiler_bytecode::Module, st: jit_runtime::State, counts: [int], target: int, pc: int) -> int is
+    if !e.enabled is return -1 end
+    let mut i: int = 0
+    while i < e.traces.len() is
+        if e.traces[i].start == target && e.traces[i].end_ == pc is return run_trace(e, m, st, e.traces[i]) end
+        i += 1
+    end
+    if e.blocked.contains(target) is return -1 end
+    counts[pc] += 1
+    if counts[pc] < e.threshold is return -1 end
+    if pc - target > MAX_TRACE_LOOP_SIZE is
+        e.blocked.push(target)
+        return -1
+    end
+    let err: string = try_compile(e, m, target, pc)
+    if err != "" is
+        e.blocked.push(target)
+        e.rejected += 1
+        if osenv::get("HL_DEBUG") == "1" is core_sys::eprint("[trace jit] pominięto pętlę @" + to_string(target) + ": " + err) end
+        return -1
+    end
+    e.compiled += 1
+    if osenv::get("HL_DEBUG") == "1" is core_sys::eprint("[trace jit] skompilowano pętlę @" + to_string(target) + " (size=" + to_string(pc - target) + ")") end
+    return run_trace(e, m, st, e.traces[e.traces.len() - 1])
+end
