@@ -1,0 +1,179 @@
+using "2026"
+;; parser_gen — generacje języka (`using <gen N>`), shebang, ImportDecl, ExternRuntime
+;; (port parser/gen.rs, shebang.rs, import_spec.rs, extern_spec.rs).
+use "std -> strings" from "str"
+mod parser_ast
+
+pub let HL_MAX_GEN: int = 2
+pub let HL_DEFAULT_GEN: int = 2
+pub let HL_ROLLING_GEN: int = 2147483647
+
+;; Gen(0)=nieprawidłowy; err niepusty = błąd
+struct Gen is
+    pub n: int
+    pub err: string
+end
+
+pub fn gen_default() -> Gen is return Gen { n: HL_DEFAULT_GEN, err: "" } end
+pub fn gen_rolling() -> Gen is return Gen { n: HL_ROLLING_GEN, err: "" } end
+pub fn gen_is_rolling(g: Gen) -> bool is return g.n == HL_ROLLING_GEN end
+pub fn gen_number(g: Gen) -> int is
+    if g.n == HL_ROLLING_GEN is return HL_MAX_GEN end
+    return g.n
+end
+pub fn gen_display(g: Gen) -> string is
+    if gen_is_rolling(g) is return "ROLLING" end
+    return "gen " + to_string(g.n)
+end
+
+pub fn gen_new(n: int) -> Gen is
+    if n == 0 is return Gen { n: 0, err: "Nieprawidlowy gen: 0 (geny sa numerowane od 1)" } end
+    if n > HL_MAX_GEN && n != HL_ROLLING_GEN is
+        return Gen { n: 0, err: "Gen " + to_string(n) + " nie jest wspierany (max: gen " + to_string(HL_MAX_GEN) + ")" }
+    end
+    return Gen { n: n, err: "" }
+end
+
+;; nazwa funkcjonalności -> minimalny gen
+pub fn feature_min_gen(f: string) -> int is
+    if f == "typed-vars" || f == "for" || f == "while" || f == "match" || f == "arith" || f == "pipe-var" || f == "multiline" || f == "hackeros-api" || f == "extern" || f == "coreutils" is return 2 end
+    if f == "async" || f == "closures" is return 3 end
+    return 1
+end
+
+pub fn gen_supports(g: Gen, feature: string) -> bool is
+    if gen_is_rolling(g) is return true end
+    return g.n >= feature_min_gen(feature)
+end
+
+pub fn parse_gen_declaration(line0: string) -> Gen is
+    let line: string = str::trim(line0)
+    if !line.starts_with("using") is
+        return Gen { n: 0, err: "Blad parsowania deklaracji gena: '" + line + "'" }
+    end
+    let mut inner: string = str::trim(str::slice(line, 5, line.len()))
+    while inner.starts_with("<") is inner = str::slice(inner, 1, inner.len()) end
+    while inner.ends_with(">") is inner = str::slice(inner, 0, inner.len() - 1) end
+    inner = str::trim(inner)
+    if str::to_lower(inner) == "rolling" is return gen_rolling() end
+    if inner.starts_with("gen") is
+        let ns: string = str::trim(str::slice(inner, 3, inner.len()))
+        if !parser_ast::is_int_str(ns) || ns.starts_with("-") is
+            return Gen { n: 0, err: "Blad parsowania deklaracji gena: oczekiwano liczby, dostano '" + ns + "'" }
+        end
+        return gen_new(parser_ast::str_to_int_safe(ns))
+    end
+    return Gen { n: 0, err: "Blad parsowania deklaracji gena: oczekiwano 'gen N' lub 'ROLLING', dostano '" + inner + "'" }
+end
+
+;; pierwsze 10 linii: pomija shebang/komentarze/puste, szuka `using`
+pub fn extract_gen(source: string) -> Gen is
+    let lines: [string] = str::split(source, "\n")
+    let mut i: int = 0
+    while i < lines.len() && i < 10 is
+        let t: string = str::trim(lines[i])
+        i += 1
+        if t.starts_with("#!") || t.starts_with(";;") || t.starts_with("//") || t == "" is continue end
+        if t.starts_with("using") is
+            let g: Gen = parse_gen_declaration(t)
+            if g.err != "" is return Gen { n: HL_DEFAULT_GEN, err: g.err } end
+            return g
+        end
+        break
+    end
+    return gen_default()
+end
+
+;; ── shebang ──────────────────────────────────────────────────────────────────
+struct ShebangInfo is
+    pub raw: string
+    pub interpreter: string
+    pub args: [string]
+    pub present: bool
+end
+
+pub fn shebang_parse(line: string) -> ShebangInfo is
+    let none: ShebangInfo = ShebangInfo { raw: "", interpreter: "", args: [], present: false }
+    if !line.starts_with("#!") is return none end
+    let parts: [string] = str::split_whitespace(str::slice(line, 2, line.len()))
+    if parts.len() == 0 is return none end
+    let mut args: [string] = []
+    let mut i: int = 1
+    while i < parts.len() is
+        args.push(parts[i])
+        i += 1
+    end
+    return ShebangInfo { raw: line, interpreter: parts[0], args: args, present: true }
+end
+
+pub fn shebang_is_hl(s: ShebangInfo) -> bool is
+    if s.interpreter.ends_with("hl") is return true end
+    return s.interpreter.ends_with("env") && s.args.len() > 0 && s.args[0] == "hl"
+end
+
+struct Preprocessed is
+    pub source: string
+    pub shebang: ShebangInfo
+    pub offset: int
+end
+
+;; usuwa shebang i `using <...>` (zastępując pustą linią — numery linii zachowane)
+pub fn preprocess(source: string) -> Preprocessed is
+    let nl: int = source.index_of("\n")
+    let mut first: string = source
+    let mut rest: string = ""
+    if nl >= 0 is
+        first = str::slice(source, 0, nl)
+        rest = str::slice(source, nl + 1, source.len())
+    end
+    let mut sb: ShebangInfo = ShebangInfo { raw: "", interpreter: "", args: [], present: false }
+    let mut body: string = source
+    if first.starts_with("#!") is
+        sb = shebang_parse(first)
+        body = rest
+    end
+    let mut out: [string] = []
+    for line in str::split(body, "\n") is
+        let t: string = str::trim(line)
+        let mut keep: bool = true
+        if t.starts_with("using") is
+            let after: string = str::trim(str::slice(t, 5, t.len()))
+            if after.starts_with("<") && after.ends_with(">") is keep = false end
+        end
+        if keep is out.push(line) else is out.push("") end
+    end
+    let cleaned: string = str::join(out, "\n")
+    if sb.present is return Preprocessed { source: "\n" + cleaned, shebang: sb, offset: 1 } end
+    return Preprocessed { source: cleaned, shebang: sb, offset: 0 }
+end
+
+;; ── runtime extern ───────────────────────────────────────────────────────────
+pub fn runtime_from_str(s: string) -> parser_ast::ExternRuntime is
+    let t: string = str::to_lower(str::trim(s))
+    if t == "shell" || t == "sh" || t == "bash" is return parser_ast::ExternRuntime::RtShell end
+    if t == "python" || t == "python3" || t == "py" is return parser_ast::ExternRuntime::RtPython end
+    if t == "java" || t == "jar" || t == "jvm" is return parser_ast::ExternRuntime::RtJava end
+    if t == "so" || t == "dylib" || t == "native" is return parser_ast::ExternRuntime::RtSo end
+    return parser_ast::ExternRuntime::RtElf
+end
+
+pub fn runtime_name(r: parser_ast::ExternRuntime) -> string is
+    match r is
+        parser_ast::ExternRuntime::RtShell => return "shell"
+        parser_ast::ExternRuntime::RtPython => return "python"
+        parser_ast::ExternRuntime::RtJava => return "java"
+        parser_ast::ExternRuntime::RtElf => return "elf"
+        parser_ast::ExternRuntime::RtSo => return "so"
+    end
+    return "elf"
+end
+
+pub fn runtime_launcher(r: parser_ast::ExternRuntime) -> string is
+    match r is
+        parser_ast::ExternRuntime::RtShell => return "bash"
+        parser_ast::ExternRuntime::RtPython => return "python3"
+        parser_ast::ExternRuntime::RtJava => return "java"
+        _ => return ""
+    end
+    return ""
+end
