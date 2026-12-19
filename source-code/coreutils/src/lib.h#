@@ -1,0 +1,868 @@
+using "2026"
+;; coreutils_lib — 33 wbudowane narzędzia `/>` (port source-code/coreutils: lib.rs + tools/*.rs).
+;; Każde narzędzie drukuje wynik i zwraca go w BuiltinRes.out (dla `/> cmd |> @var`).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> conv" from "conv"
+mod parser_ast
+mod core_sys
+
+struct BuiltinRes is
+    pub code: int
+    pub out: string
+    pub err: string      ;; != "" => błąd fatalny (bail!)
+end
+
+fn bok(out: string) -> BuiltinRes is return BuiltinRes { code: 0, out: out, err: "" } end
+fn bcode(c: int, out: string) -> BuiltinRes is return BuiltinRes { code: c, out: out, err: "" } end
+fn bfail(msg: string) -> BuiltinRes is return BuiltinRes { code: 1, out: "", err: msg } end
+
+fn emit(s: string) is print(s) end
+
+fn chomp(s: string) -> string is
+    let mut t: string = s
+    while t.ends_with("\n") is t = str::slice(t, 0, t.len() - 1) end
+    return t
+end
+
+fn lines_of(s: string) -> [string] is
+    if s == "" is return [] end
+    let mut ls: [string] = str::split(s, "\n")
+    if ls.len() > 0 && ls[ls.len() - 1] == "" is ls.pop() end
+    return ls
+end
+
+fn err_line(tool: string, msg: string) is
+    core_sys::eprint("[/> " + tool + "] " + msg)
+end
+
+fn read_files_or_stdin(files: [string]) -> string is
+    if files.len() == 0 is return core_sys::read_stdin() end
+    let mut all: string = ""
+    for f in files is all = all + fs::read(f) end
+    return all
+end
+
+fn shell_split(s: string) -> [string] is
+    let mut words: [string] = []
+    let mut cur: string = ""
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 39 && !in_dq is in_sq = !in_sq
+        elsif c == 34 && !in_sq is in_dq = !in_dq
+        elsif (c == 32 || c == 9) && !in_sq && !in_dq is
+            if cur != "" is
+                words.push(cur)
+                cur = ""
+            end
+        else is
+            cur = cur + str_from_byte(c)
+        end
+        i += 1
+    end
+    if cur != "" is words.push(cur) end
+    return words
+end
+
+fn rest_of(args: [string], from: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = from
+    while i < args.len() is
+        out.push(args[i])
+        i += 1
+    end
+    return out
+end
+
+pub fn run_builtin(raw0: string, capture: bool) -> BuiltinRes is
+    let raw: string = str::trim(raw0)
+    if raw == "" is return bok("") end
+    let parts: [string] = shell_split(raw)
+    if parts.len() == 0 is return bok("") end
+    let cmd: string = parts[0]
+    let a: [string] = rest_of(parts, 1)
+    let mut r: BuiltinRes = bok("")
+    if cmd == "echo" is r = t_echo(a)
+    elsif cmd == "cat" is r = t_cat(a)
+    elsif cmd == "ls" is r = t_ls(a)
+    elsif cmd == "grep" is r = t_grep(a)
+    elsif cmd == "head" is r = t_headtail(a, true)
+    elsif cmd == "tail" is r = t_headtail(a, false)
+    elsif cmd == "wc" is r = t_wc(a)
+    elsif cmd == "find" is r = t_find(a)
+    elsif cmd == "cp" is r = t_cp(a)
+    elsif cmd == "mv" is r = t_mv(a)
+    elsif cmd == "rm" is r = t_rm(a)
+    elsif cmd == "mkdir" is r = t_mkdir(a)
+    elsif cmd == "touch" is r = t_touch(a)
+    elsif cmd == "sort" is r = t_sort(a)
+    elsif cmd == "uniq" is r = t_uniq(a)
+    elsif cmd == "cut" is r = t_cut(a)
+    elsif cmd == "tr" is r = t_tr(a)
+    elsif cmd == "rev" is r = t_rev(a)
+    elsif cmd == "basename" is r = t_basename(a)
+    elsif cmd == "dirname" is r = t_dirname(a)
+    elsif cmd == "stat" is r = t_shell("stat", a)
+    elsif cmd == "du" is r = t_shell("du", a)
+    elsif cmd == "chmod" is r = t_shell("chmod", a)
+    elsif cmd == "pwd" is
+        let c: string = fs::cwd()
+        write(c)
+        r = bok(c)
+    elsif cmd == "which" is r = t_which(a)
+    elsif cmd == "env" is r = t_env(a)
+    elsif cmd == "date" is r = t_shell("date", a)
+    elsif cmd == "sleep" is r = t_shell("sleep", a)
+    elsif cmd == "true" is r = bok("")
+    elsif cmd == "false" is r = bcode(1, "")
+    elsif cmd == "seq" is r = t_seq(a)
+    elsif cmd == "printf" is r = t_printf(a)
+    elsif cmd == "yes" is r = t_yes(a)
+    elsif cmd == "tee" is r = t_tee(a)
+    elsif cmd == "xargs" is r = t_xargs(a)
+    else is return bfail("[/>] nieznana komenda: '" + cmd + "'. Użyj > dla zewnętrznych narzędzi.") end
+    return r
+end
+
+fn t_echo(args: [string]) -> BuiltinRes is
+    let mut newline: bool = true
+    let mut escape: bool = false
+    let mut parts: [string] = []
+    for x in args is
+        if x == "-n" is newline = false
+        elsif x == "-e" is escape = true
+        elsif x == "-E" is escape = false
+        else is parts.push(x) end
+    end
+    let mut out: string = str::join(parts, " ")
+    if escape is
+        out = str::replace_all(str::replace_all(str::replace_all(str::replace_all(out, "\\n", "\n"), "\\t", "\t"), "\\r", "\r"), "\\\\", "\\")
+    end
+    let s: string = if_nl(out, newline)
+    emit(s)
+    return bok(chomp(s))
+end
+
+fn pad_left(s: string, w: int) -> string is
+    let mut r: string = s
+    while r.len() < w is r = " " + r end
+    return r
+end
+
+fn if_nl(out: string, nl: bool) -> string is
+    if nl is return out + "\n" end
+    return out
+end
+
+fn t_cat(args: [string]) -> BuiltinRes is
+    if args.len() == 0 is
+        let b: string = core_sys::read_stdin()
+        emit(b)
+        return bok(chomp(b))
+    end
+    let mut all: string = ""
+    let mut code: int = 0
+    for p in args is
+        if p == "-" is
+            let b: string = core_sys::read_stdin()
+            emit(b)
+            all = all + b
+        elsif fs::exists(p) is
+            let s: string = fs::read(p)
+            emit(s)
+            all = all + s
+        else is
+            err_line("cat", p + ": No such file or directory (os error 2)")
+            code = 1
+        end
+    end
+    return bcode(code, chomp(all))
+end
+
+fn t_ls(args: [string]) -> BuiltinRes is
+    let mut long: bool = false
+    let mut all: bool = false
+    let mut paths: [string] = []
+    for x in args is
+        if x == "-l" is long = true
+        elsif x == "-a" is all = true
+        elsif x == "-la" || x == "-al" is
+            long = true
+            all = true
+        else is paths.push(x) end
+    end
+    if paths.len() == 0 is paths.push(".") end
+    let mut out: string = ""
+    let mut code: int = 0
+    for p in paths is
+        if !fs::exists(p) is
+            err_line("ls", "Nie znaleziono: " + p)
+            code = 1
+            continue
+        end
+        if fs::is_dir(p) is
+            for name in core_sys::sort_strings(fs::list_dir(p)) is
+                if !all && name.starts_with(".") is continue end
+                let mut line: string = name + "\n"
+                if long is
+                    let full: string = core_sys::path_join(p, name)
+                    let mut d: string = "-"
+                    if fs::is_dir(full) is d = "d" end
+                    line = d + pad_left(to_string(fs::size(full)), 10) + "  " + name + "\n"
+                end
+                emit(line)
+                out = out + line
+            end
+        else is
+            emit(p + "\n")
+            out = out + p + "\n"
+        end
+    end
+    return bcode(code, chomp(out))
+end
+
+fn t_grep(args: [string]) -> BuiltinRes is
+    let mut icase: bool = false
+    let mut invert: bool = false
+    let mut count_only: bool = false
+    let mut recursive: bool = false
+    let mut pattern: string = ""
+    let mut have_pat: bool = false
+    let mut files: [string] = []
+    let mut i: int = 0
+    while i < args.len() is
+        let x: string = args[i]
+        if x == "-i" || x == "--ignore-case" is icase = true
+        elsif x == "-v" || x == "--invert-match" is invert = true
+        elsif x == "-c" || x == "--count" is count_only = true
+        elsif x == "-r" || x == "-R" is recursive = true
+        elsif x == "-e" is
+            i += 1
+            if i < args.len() is
+                pattern = args[i]
+                have_pat = true
+            end
+        elsif x.starts_with("-") is
+            i += 0
+        elsif !have_pat is
+            pattern = x
+            have_pat = true
+        else is files.push(x) end
+        i += 1
+    end
+    let pat: string = if_lower(pattern, icase)
+    let mut out: string = ""
+    let mut found: bool = false
+    let mut code: int = 1
+    let mut srcs: [string] = []
+    for f in files is srcs.push(f) end
+    let mut stdin_mode: bool = files.len() == 0
+    if recursive is
+        let mut expanded: [string] = []
+        for f in files is
+            if fs::is_dir(f) is
+                for w in fs::walk(f) is
+                    if fs::is_file(w) is expanded.push(w) end
+                end
+            else is expanded.push(f) end
+        end
+        srcs = expanded
+    end
+    if stdin_mode is
+        let lines: [string] = lines_of(core_sys::read_stdin())
+        let mut matches: int = 0
+        for line in lines is
+            let hit: bool = if_lower(line, icase).contains(pat)
+            let show: bool = hit != invert
+            if show is
+                matches += 1
+                found = true
+                if !count_only is
+                    emit(line + "\n")
+                    out = out + line + "\n"
+                end
+            end
+        end
+        if count_only is
+            emit(to_string(matches) + "\n")
+            out = out + to_string(matches) + "\n"
+        end
+    else is
+        for f in srcs is
+            if !fs::exists(f) is
+                err_line("grep", f + ": No such file or directory (os error 2)")
+                code = 2
+                continue
+            end
+            let mut matches: int = 0
+            for line in lines_of(fs::read(f)) is
+                let hit: bool = if_lower(line, icase).contains(pat)
+                if hit != invert is
+                    matches += 1
+                    found = true
+                    if !count_only is
+                        let mut formatted: string = line + "\n"
+                        if srcs.len() > 1 || recursive is formatted = f + ":" + line + "\n" end
+                        emit(formatted)
+                        out = out + formatted
+                    end
+                end
+            end
+            if count_only is
+                emit(to_string(matches) + "\n")
+                out = out + to_string(matches) + "\n"
+            end
+        end
+    end
+    if found is code = 0 end
+    return bcode(code, chomp(out))
+end
+
+fn if_lower(s: string, on: bool) -> string is
+    if on is return str::to_lower(s) end
+    return s
+end
+
+fn t_headtail(args: [string], head: bool) -> BuiltinRes is
+    let mut n: int = 10
+    let mut files: [string] = []
+    let mut i: int = 0
+    while i < args.len() is
+        let x: string = args[i]
+        if x == "-n" is
+            i += 1
+            if i < args.len() is n = parser_ast::str_to_int_safe(args[i]) end
+        elsif x.starts_with("-") && x.len() > 1 && parser_ast::is_int_str(str::slice(x, 1, x.len())) is
+            n = parser_ast::str_to_int_safe(str::slice(x, 1, x.len()))
+        else is files.push(x) end
+        i += 1
+    end
+    let mut out: string = ""
+    let mut sources: [string] = []
+    if files.len() == 0 is sources.push(core_sys::read_stdin())
+    else is
+        for f in files is sources.push(fs::read(f)) end
+    end
+    for content in sources is
+        let ls: [string] = lines_of(content)
+        let mut start: int = 0
+        let mut end_: int = ls.len()
+        if head is
+            if n < end_ is end_ = n end
+        else is
+            if ls.len() > n is start = ls.len() - n end
+        end
+        let mut k: int = start
+        while k < end_ is
+            emit(ls[k] + "\n")
+            out = out + ls[k] + "\n"
+            k += 1
+        end
+    end
+    return bok(chomp(out))
+end
+
+fn t_wc(args: [string]) -> BuiltinRes is
+    let mut cl: bool = false
+    let mut cw: bool = false
+    let mut cc: bool = false
+    let mut files: [string] = []
+    for x in args is
+        if x == "-l" is cl = true
+        elsif x == "-w" is cw = true
+        elsif x == "-c" || x == "-m" is cc = true
+        else is files.push(x) end
+    end
+    if !cl && !cw && !cc is
+        cl = true
+        cw = true
+        cc = true
+    end
+    let mut out: string = ""
+    let mut contents: [string] = []
+    let mut names: [string] = []
+    if files.len() == 0 is
+        contents.push(core_sys::read_stdin())
+        names.push("")
+    else is
+        for f in files is
+            contents.push(fs::read(f))
+            names.push(f)
+        end
+    end
+    let mut k: int = 0
+    while k < contents.len() is
+        let c: string = contents[k]
+        let mut cols: [string] = []
+        if cl is cols.push(to_string(lines_of(c).len())) end
+        if cw is cols.push(to_string(str::split_whitespace(c).len())) end
+        if cc is cols.push(to_string(c.len())) end
+        let mut line: string = str::join(cols, " ")
+        if names[k] != "" is line = line + " " + names[k] end
+        emit(line + "\n")
+        out = out + line + "\n"
+        k += 1
+    end
+    return bok(chomp(out))
+end
+
+fn glob_ok(name: string, pat: string) -> bool is
+    if pat.contains("*") is
+        let p: string = str::replace_all(str::replace_all(pat, "*.", ""), "*", "")
+        if p != "" && !name.contains(p) is return false end
+        return true
+    end
+    return name == pat
+end
+
+fn find_rec(dir: string, name_pat: string, tf: string, maxdepth: int, depth: int, out: [string]) is
+    if maxdepth >= 0 && depth > maxdepth is return end
+    if !fs::exists(dir) is return end
+    if fs::is_file(dir) is
+        if find_match(dir, name_pat, tf) is out.push(dir) end
+        return
+    end
+    for name in core_sys::sort_strings(fs::list_dir(dir)) is
+        let path: string = core_sys::path_join(dir, name)
+        if find_match(path, name_pat, tf) is out.push(path) end
+        if fs::is_dir(path) is find_rec(path, name_pat, tf, maxdepth, depth + 1, out) end
+    end
+end
+
+fn find_match(path: string, name_pat: string, tf: string) -> bool is
+    if tf == "f" && !fs::is_file(path) is return false end
+    if tf == "d" && !fs::is_dir(path) is return false end
+    if name_pat != "" is return glob_ok(core_sys::basename(path), name_pat) end
+    return true
+end
+
+fn t_find(args: [string]) -> BuiltinRes is
+    let mut start: string = "."
+    if args.len() > 0 is start = args[0] end
+    let mut name_pat: string = ""
+    let mut tf: string = ""
+    let mut maxd: int = -1
+    let mut i: int = 1
+    while i < args.len() is
+        if args[i] == "-name" && i + 1 < args.len() is
+            i += 1
+            name_pat = args[i]
+        elsif args[i] == "-type" && i + 1 < args.len() is
+            i += 1
+            tf = str::slice(args[i], 0, 1)
+        elsif args[i] == "-maxdepth" && i + 1 < args.len() is
+            i += 1
+            maxd = parser_ast::str_to_int_safe(args[i])
+        end
+        i += 1
+    end
+    let found: [string] = []
+    find_rec(start, name_pat, tf, maxd, 0, found)
+    let mut out: string = ""
+    for f in found is out = out + f + "\n" end
+    emit(out)
+    return bok(chomp(out))
+end
+
+fn t_cp(args: [string]) -> BuiltinRes is
+    let mut recursive: bool = false
+    let mut files: [string] = []
+    for x in args is
+        if x == "-r" || x == "-R" || x == "--recursive" is recursive = true else is files.push(x) end
+    end
+    if files.len() < 2 is return bfail("[/> cp] Użycie: cp [-r] src dst") end
+    let dst: string = files[files.len() - 1]
+    let mut k: int = 0
+    while k < files.len() - 1 is
+        let src: string = files[k]
+        if fs::is_dir(src) && recursive is
+            core_sys::system("cp -r " + core_sys::sq(src) + " " + core_sys::sq(dst))
+        elsif fs::is_file(src) is
+            let mut dest: string = dst
+            if fs::is_dir(dst) is dest = core_sys::path_join(dst, core_sys::basename(src)) end
+            fs::copy(src, dest)
+        else is
+            err_line("cp", src + " nie istnieje")
+            return bcode(1, "")
+        end
+        k += 1
+    end
+    return bok("")
+end
+
+fn t_mv(args: [string]) -> BuiltinRes is
+    if args.len() < 2 is return bfail("[/> mv] Użycie: mv src dst") end
+    fs::rename(args[0], args[1])
+    return bok("")
+end
+
+fn t_rm(args: [string]) -> BuiltinRes is
+    let mut recursive: bool = false
+    let mut force: bool = false
+    let mut paths: [string] = []
+    for x in args is
+        if x == "-r" || x == "-R" || x == "--recursive" is recursive = true
+        elsif x == "-f" || x == "--force" is force = true
+        elsif x == "-rf" || x == "-fr" is
+            recursive = true
+            force = true
+        else is paths.push(x) end
+    end
+    let mut code: int = 0
+    for p in paths is
+        if !fs::exists(p) is
+            if !force is
+                err_line("rm", p + " nie istnieje")
+                code = 1
+            end
+            continue
+        end
+        if fs::is_dir(p) && recursive is fs::rmdir_all(p)
+        elsif fs::is_file(p) is fs::remove(p)
+        else is
+            err_line("rm", p + " jest katalogiem — użyj -r")
+            code = 1
+        end
+    end
+    return bcode(code, "")
+end
+
+fn t_mkdir(args: [string]) -> BuiltinRes is
+    let mut parents: bool = false
+    let mut paths: [string] = []
+    for x in args is
+        if x == "-p" || x == "--parents" is parents = true else is paths.push(x) end
+    end
+    for p in paths is
+        if parents is core_sys::mkdir_p(p) else is fs::mkdir(p) end
+    end
+    return bok("")
+end
+
+fn t_touch(args: [string]) -> BuiltinRes is
+    for p in args is
+        if !fs::exists(p) is fs::write(p, "") else is core_sys::system("touch " + core_sys::sq(p)) end
+    end
+    return bok("")
+end
+
+fn num_lt(a: string, b: string) -> bool is
+    let x: f64 = 0.0
+    return fnum(a) < fnum(b)
+end
+
+fn fnum(s: string) -> f64 is
+    if parser_ast::is_float_str(s) is return conv::str_to_float(s) end
+    return 0.0
+end
+
+fn t_sort(args: [string]) -> BuiltinRes is
+    let mut reverse: bool = false
+    let mut numeric: bool = false
+    let mut unique: bool = false
+    let mut files: [string] = []
+    for x in args is
+        if x == "-r" is reverse = true
+        elsif x == "-n" is numeric = true
+        elsif x == "-u" is unique = true
+        else is files.push(x) end
+    end
+    let ls: [string] = lines_of(read_files_or_stdin(files))
+    let mut sorted: [string] = []
+    if numeric is
+        for x in ls is
+            let mut i: int = sorted.len()
+            sorted.push(x)
+            while i > 0 && fnum(sorted[i - 1]) > fnum(x) is
+                sorted[i] = sorted[i - 1]
+                i -= 1
+            end
+            sorted[i] = x
+        end
+    else is sorted = core_sys::sort_strings(ls) end
+    if reverse is
+        let mut r: [string] = []
+        let mut i: int = sorted.len() - 1
+        while i >= 0 is
+            r.push(sorted[i])
+            i -= 1
+        end
+        sorted = r
+    end
+    if unique is
+        let mut u: [string] = []
+        for x in sorted is
+            if u.len() == 0 || u[u.len() - 1] != x is u.push(x) end
+        end
+        sorted = u
+    end
+    let out: string = str::join(sorted, "\n")
+    write(out)
+    return bok(out)
+end
+
+fn t_uniq(args: [string]) -> BuiltinRes is
+    let mut files: [string] = []
+    for x in args is
+        if !x.starts_with("-") is files.push(x) end
+    end
+    let mut out: [string] = []
+    for l in lines_of(read_files_or_stdin(files)) is
+        if out.len() == 0 || out[out.len() - 1] != l is out.push(l) end
+    end
+    for l in out is write(l) end
+    return bok(str::join(out, "\n"))
+end
+
+fn t_cut(args: [string]) -> BuiltinRes is
+    let mut delim: string = "\t"
+    let mut fields: [int] = []
+    let mut has_range: bool = false
+    let mut ra: int = 1
+    let mut rb: int = 2147483647
+    let mut files: [string] = []
+    let mut i: int = 0
+    while i < args.len() is
+        let x: string = args[i]
+        if x == "-d" is
+            i += 1
+            if i < args.len() && args[i].len() > 0 is delim = str::slice(args[i], 0, 1) end
+        elsif x == "-f" is
+            i += 1
+            if i < args.len() is
+                for part in str::split(args[i], ",") is
+                    if parser_ast::is_int_str(str::trim(part)) is fields.push(parser_ast::str_to_int_safe(str::trim(part))) end
+                end
+            end
+        elsif x == "-c" is
+            i += 1
+            if i < args.len() is
+                let ps: [string] = str::split(args[i], "-")
+                if ps.len() == 2 is
+                    has_range = true
+                    ra = 1
+                    if parser_ast::is_int_str(ps[0]) is ra = parser_ast::str_to_int_safe(ps[0]) end
+                    if parser_ast::is_int_str(ps[1]) is rb = parser_ast::str_to_int_safe(ps[1]) end
+                end
+            end
+        elsif !x.starts_with("-") is files.push(x) end
+        i += 1
+    end
+    let mut out: string = ""
+    for line in lines_of(read_files_or_stdin(files)) is
+        let mut result: string = line
+        if has_range is
+            let st: int = ra - 1
+            let mut en: int = rb
+            if en > line.len() is en = line.len() end
+            if st < en is result = str::slice(line, st, en) else is result = "" end
+        elsif fields.len() > 0 is
+            let cols: [string] = str::split(line, delim)
+            let mut sel: [string] = []
+            for f in fields is
+                if f >= 1 && f <= cols.len() is sel.push(cols[f - 1]) end
+            end
+            result = str::join(sel, delim)
+        end
+        write(result)
+        out = out + result + "\n"
+    end
+    return bok(chomp(out))
+end
+
+fn expand_set(s: string) -> [string] is
+    let mut cs: [string] = []
+    let mut i: int = 0
+    while i < s.len() is
+        if i + 2 < s.len() && byte_at(s, i + 1) == 45 is
+            let mut c: int = byte_at(s, i)
+            while c <= byte_at(s, i + 2) is
+                cs.push(str_from_byte(c))
+                c += 1
+            end
+            i += 3
+        else is
+            cs.push(str_from_byte(byte_at(s, i)))
+            i += 1
+        end
+    end
+    return cs
+end
+
+fn t_tr(args: [string]) -> BuiltinRes is
+    let mut delete: bool = false
+    let mut sets: [string] = []
+    for x in args is
+        if x == "-d" is delete = true
+        elsif x == "-s" is delete = delete
+        else is sets.push(x) end
+    end
+    let content: string = core_sys::read_stdin()
+    let mut result: string = ""
+    if delete && sets.len() > 0 is
+        let del: [string] = expand_set(sets[0])
+        let mut i: int = 0
+        while i < content.len() is
+            let c: string = str::slice(content, i, i + 1)
+            if !del.contains(c) is result = result + c end
+            i += 1
+        end
+    elsif sets.len() >= 2 is
+        let s1: [string] = expand_set(sets[0])
+        let s2: [string] = expand_set(sets[1])
+        let mut i: int = 0
+        while i < content.len() is
+            let c: string = str::slice(content, i, i + 1)
+            let mut mapped: string = c
+            let mut p: int = 0
+            while p < s1.len() is
+                if s1[p] == c is
+                    if p < s2.len() is mapped = s2[p] else is mapped = s2[s2.len() - 1] end
+                    break
+                end
+                p += 1
+            end
+            result = result + mapped
+            i += 1
+        end
+    else is result = content end
+    emit(result)
+    return bok(chomp(result))
+end
+
+fn t_rev(args: [string]) -> BuiltinRes is
+    let mut out: string = ""
+    for l in lines_of(read_files_or_stdin(args)) is
+        write(str::reverse(l))
+        out = out + str::reverse(l) + "\n"
+    end
+    return bok(chomp(out))
+end
+
+fn t_basename(args: [string]) -> BuiltinRes is
+    if args.len() == 0 is return bfail("[/> basename] brak argumentu") end
+    let mut b: string = core_sys::basename(args[0])
+    if args.len() > 1 && b.ends_with(args[1]) && b != args[1] is b = str::slice(b, 0, b.len() - args[1].len()) end
+    write(b)
+    return bok(b)
+end
+
+fn t_dirname(args: [string]) -> BuiltinRes is
+    if args.len() == 0 is return bfail("[/> dirname] brak argumentu") end
+    let d: string = core_sys::dirname(args[0])
+    write(d)
+    return bok(d)
+end
+
+fn t_which(args: [string]) -> BuiltinRes is
+    let mut code: int = 0
+    let mut out: string = ""
+    for x in args is
+        let p: string = core_sys::which(x)
+        if p == "" is code = 1 else is
+            write(p)
+            out = out + p + "\n"
+        end
+    end
+    return bcode(code, chomp(out))
+end
+
+fn t_env(args: [string]) -> BuiltinRes is
+    if args.len() > 0 is
+        let v: string = osenv::get(args[0])
+        write(v)
+        return bok(v)
+    end
+    let r: core_sys::Run = core_sys::run_capture("env")
+    emit(r.out)
+    return bok(chomp(r.out))
+end
+
+fn t_seq(args: [string]) -> BuiltinRes is
+    let mut a: int = 1
+    let mut step: int = 1
+    let mut b: int = 1
+    if args.len() == 1 is b = parser_ast::str_to_int_safe(args[0]) end
+    if args.len() == 2 is
+        a = parser_ast::str_to_int_safe(args[0])
+        b = parser_ast::str_to_int_safe(args[1])
+    end
+    if args.len() >= 3 is
+        a = parser_ast::str_to_int_safe(args[0])
+        step = parser_ast::str_to_int_safe(args[1])
+        b = parser_ast::str_to_int_safe(args[2])
+    end
+    if step == 0 is return bfail("[/> seq] krok nie może być 0") end
+    let mut out: string = ""
+    let mut i: int = a
+    while (step > 0 && i <= b) || (step < 0 && i >= b) is
+        write(to_string(i))
+        out = out + to_string(i) + "\n"
+        i += step
+    end
+    return bok(chomp(out))
+end
+
+fn t_printf(args: [string]) -> BuiltinRes is
+    if args.len() == 0 is return bok("") end
+    let mut cmd: string = "printf"
+    for x in args is cmd = cmd + " " + core_sys::sq(x) end
+    let r: core_sys::Run = core_sys::run_capture(cmd)
+    emit(r.out)
+    return bcode(r.code, chomp(r.out))
+end
+
+fn t_yes(args: [string]) -> BuiltinRes is
+    let mut s: string = "y"
+    if args.len() > 0 is s = str::join(args, " ") end
+    ;; kontrolowane: 1000 linii (jak ogranicznik w Rust — `yes` bez końca zawiesza potok)
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < 1000 is
+        write(s)
+        out = out + s + "\n"
+        i += 1
+    end
+    return bok(chomp(out))
+end
+
+fn t_tee(args: [string]) -> BuiltinRes is
+    let mut append: bool = false
+    let mut files: [string] = []
+    for x in args is
+        if x == "-a" is append = true else is files.push(x) end
+    end
+    let content: string = core_sys::read_stdin()
+    emit(content)
+    for f in files is
+        if append is fs::append(f, content) else is fs::write(f, content) end
+    end
+    return bok(chomp(content))
+end
+
+fn t_xargs(args: [string]) -> BuiltinRes is
+    let input: string = core_sys::read_stdin()
+    let mut base: string = "echo"
+    if args.len() > 0 is
+        base = ""
+        for x in args is base = base + core_sys::sq(x) + " " end
+    end
+    let items: [string] = str::split_whitespace(input)
+    let mut full: string = base
+    for it in items is full = full + " " + core_sys::sq(it) end
+    let r: core_sys::Run = core_sys::run_capture(full)
+    emit(r.out)
+    return bcode(r.code, chomp(r.out))
+end
+
+fn t_shell(tool: string, args: [string]) -> BuiltinRes is
+    let mut cmd: string = tool
+    for x in args is cmd = cmd + " " + core_sys::sq(x) end
+    let r: core_sys::Run = core_sys::run_capture(cmd)
+    emit(r.out)
+    return bcode(r.code, chomp(r.out))
+end
