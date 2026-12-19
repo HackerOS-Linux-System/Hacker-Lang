@@ -1,0 +1,277 @@
+using "2026"
+;; core_diagnostics — lint + diagnostyki błędów (port core/src/diagnostics.rs).
+;; Renderowanie robi biblioteka `nidus` (bit.io, styl miette: ╭─[plik:linia:kol], etykiety, help),
+;; kolory podsumowania — biblioteka `colors` (bit.io).
+use "std -> strings" from "str"
+use "bit -> nidus" from "nidus"
+use "bit -> colors" from "colors"
+mod parser_ast
+mod parser_gen
+mod parser_lexer
+mod core_sys
+
+;; level: 0=error 1=warning 2=hint 3=note
+struct Diag is
+    pub level: int
+    pub message: string
+    pub has_span: bool
+    pub line: int
+    pub col: int
+    pub span_len: int
+    pub suggestion: string
+    pub notes: [string]
+end
+
+pub fn diag_error(msg: string) -> Diag is
+    return Diag { level: 0, message: msg, has_span: false, line: 0, col: 0, span_len: 0, suggestion: "", notes: [] }
+end
+
+pub fn diag_warning(msg: string) -> Diag is
+    return Diag { level: 1, message: msg, has_span: false, line: 0, col: 0, span_len: 0, suggestion: "", notes: [] }
+end
+
+pub fn diag_hint(msg: string) -> Diag is
+    return Diag { level: 2, message: msg, has_span: false, line: 0, col: 0, span_len: 0, suggestion: "", notes: [] }
+end
+
+pub fn diag_span(d: Diag, line: int, col: int, len: int) -> Diag is
+    d.has_span = true
+    d.line = line
+    d.col = col
+    d.span_len = len
+    return d
+end
+
+pub fn diag_sug(d: Diag, s: string) -> Diag is
+    d.suggestion = s
+    return d
+end
+
+pub fn diag_note(d: Diag, n: string) -> Diag is
+    d.notes.push(n)
+    return d
+end
+
+;; offset bajtowy początku linii `line` (1-based)
+fn line_offset(source: string, line: int) -> int is
+    let mut off: int = 0
+    let mut ln: int = 1
+    while ln < line && off < source.len() is
+        if byte_at(source, off) == 10 is ln += 1 end
+        off += 1
+    end
+    return off
+end
+
+pub fn to_nidus(d: Diag, filename: string, source: string) -> nidus::diagnostic::Diagnostic is
+    let mut nd: nidus::diagnostic::Diagnostic = nidus::error(d.message)
+    if d.level == 1 is nd = nidus::warning(d.message) end
+    if d.level >= 2 is nd = nidus::advice(d.message) end
+    nd = nd.with_code("hl::" + level_name(d.level))
+    if d.has_span is
+        let mut off: int = line_offset(source, d.line) + d.col - 1
+        if off < 0 is off = 0 end
+        let mut len: int = d.span_len
+        if len <= 0 is len = 1 end
+        nd = nd.with_source(filename, source)
+        nd = nd.with_label(nidus::primary_label(off, len, d.message))
+    end
+    if d.suggestion != "" is nd = nd.with_help(d.suggestion) end
+    if d.notes.len() > 0 is nd = nd.with_note(str::join(d.notes, "\n")) end
+    return nd
+end
+
+fn level_name(l: int) -> string is
+    if l == 0 is return "error" end
+    if l == 1 is return "warning" end
+    if l == 2 is return "hint" end
+    return "note"
+end
+
+;; wypisz na stderr (nidus renderuje na stdout/ciąg — kierujemy ciąg do stderr)
+pub fn emit(d: Diag, filename: string, source: string) is
+    let cfg: nidus::style::Config = nidus::config_with(nidus::auto_style(), nidus::auto_theme())
+    let text: string = nidus::render(to_nidus(d, filename, source), cfg)
+    core_sys::eprint(text)
+end
+
+pub fn emit_all(ds: [Diag], filename: string, source: string) is
+    for d in ds is emit(d, filename, source) end
+end
+
+struct DiagSummary is
+    pub errors: int
+    pub warnings: int
+    pub hints: int
+end
+
+pub fn summary_of(ds: [Diag]) -> DiagSummary is
+    let s: DiagSummary = DiagSummary { errors: 0, warnings: 0, hints: 0 }
+    for d in ds is
+        if d.level == 0 is s.errors += 1
+        elsif d.level == 1 is s.warnings += 1
+        else is s.hints += 1 end
+    end
+    return s
+end
+
+pub fn summary_has_errors(s: DiagSummary) -> bool is return s.errors > 0 end
+
+pub fn summary_print(s: DiagSummary) is
+    if s.errors == 0 && s.warnings == 0 && s.hints == 0 is return end
+    let mut parts: [string] = []
+    if s.errors > 0 is parts.push(colors::bold(colors::red(to_string(s.errors) + " blad(y)"))) end
+    if s.warnings > 0 is parts.push(colors::bold(colors::yellow(to_string(s.warnings) + " ostrzezenie(a)"))) end
+    if s.hints > 0 is parts.push(colors::cyan(to_string(s.hints) + " podpowiedz(zi)")) end
+    core_sys::eprint(colors::bold(colors::bright_black("hl:")) + " " + str::join(parts, ", "))
+end
+
+;; ── lint ─────────────────────────────────────────────────────────────────────
+fn strip_cmd_prefix(line0: string, prefix: string) -> string is
+    ;; zwraca "\x00" gdy linia nie zaczyna się od prefiksu
+    let line: string = str::trim(line0)
+    if prefix == ">>" && (line.starts_with("^>>") || line.starts_with("->>")) is return "\x00" end
+    if prefix == ">" && (line.starts_with(">>") || line.starts_with("^>") || line.starts_with("->") || line.starts_with("*>")) is return "\x00" end
+    if prefix == "->" && line.starts_with("^->") is return "\x00" end
+    if line.starts_with(prefix) is return str::slice(line, prefix.len(), line.len()) end
+    return "\x00"
+end
+
+fn declared_tools(source: string) -> [string] is
+    let mut out: [string] = []
+    for l in str::split(source, "\n") is
+        let t: string = str::trim(l)
+        if t.starts_with("//") && !t.starts_with("///") && !t.ends_with("\\\\") is
+            let raw: string = str::trim(str::slice(t, 2, t.len()))
+            if raw == "" is continue end
+            let mut bin: string = raw
+            let b1: int = raw.index_of(" [")
+            let b2: int = raw.index_of("[")
+            if b1 >= 0 is bin = str::trim(str::slice(raw, 0, b1))
+            elsif b2 >= 0 is bin = str::trim(str::slice(raw, 0, b2))
+            elsif raw.contains(" ") is continue end
+            if bin != "" is out.push(bin) end
+        end
+    end
+    return out
+end
+
+fn check_missing_dep(line: string, line_no: int, declared: [string], diags: [Diag]) is
+    let mut content: string = strip_cmd_prefix(line, ">>")
+    if content == "\x00" is content = strip_cmd_prefix(line, ">") end
+    if content == "\x00" is content = strip_cmd_prefix(line, "->") end
+    if content == "\x00" is content = strip_cmd_prefix(line, "^>") end
+    if content == "\x00" is return end
+    let words: [string] = str::split_whitespace(content)
+    if words.len() == 0 is return end
+    let first: string = words[0]
+    for tool in ["nmap", "curl", "wget", "whois", "john", "hydra", "sqlmap", "nikto", "masscan", "aircrack-ng", "hashcat", "git", "python3"] is
+        if tool == first && !declared.contains(tool) is
+            let d: Diag = diag_hint("narzedzie `" + tool + "` uzyte bez deklaracji `// " + tool + "`")
+            diags.push(diag_sug(diag_span(d, line_no, 1, line.len()), "dodaj: `// " + tool + "` lub `// " + tool + " [pakiet-apt]` jesli nazwa pakietu inna niz binarka\nPrzyklady: `// ninja [ninja-build]`  `// rg [ripgrep]`  `// fd [fd-find]`"))
+        end
+    end
+end
+
+pub fn lint_source(source: string) -> [Diag] is
+    let diags: [Diag] = []
+    let declared: [string] = declared_tools(source)
+    let mut idx: int = 0
+    for raw_line in str::split(source, "\n") is
+        idx += 1
+        let line_no: int = idx
+        let trimmed: string = str::trim(raw_line)
+        let rest0: string = strip_cmd_prefix(trimmed, ">")
+        if rest0 != "\x00" is
+            let rest: string = str::trim(rest0)
+            let col: int = raw_line.index_of(">") + 1
+            if rest.starts_with("echo ") || rest == "echo" is
+                let msg: string = str::trim(str::slice(rest, 4, rest.len()))
+                let mut sug: string = "uzyj: `~>`"
+                if msg != "" is sug = "zamien na: `~> " + msg + "`" end
+                let d: Diag = diag_span(diag_error("`echo` jest zabronione w blokach komend HL"), line_no, col, trimmed.len())
+                diags.push(diag_note(diag_sug(d, sug), "operator `~>` to jedyny sposob wypisywania tekstu w HL"))
+            end
+            if rest.starts_with("sudo ") is
+                let actual: string = str::trim(str::slice(rest, 4, rest.len()))
+                let d: Diag = diag_span(diag_warning("`> sudo` — uzyj operatora `^>`"), line_no, col, trimmed.len())
+                diags.push(diag_note(diag_sug(d, "zamien na: `^> " + actual + "`"), "`^>` to natywny odpowiednik sudo w HL"))
+            end
+        end
+        if trimmed.starts_with("%") is
+            let eq: int = trimmed.index_of("=")
+            if eq > 0 is
+                let mut varname: string = str::trim(str::slice(trimmed, 1, eq))
+                while varname.ends_with(":") is varname = str::slice(varname, 0, varname.len() - 1) end
+                let c: int = varname.index_of(":")
+                if c >= 0 is varname = str::trim(str::slice(varname, 0, c)) end
+                for ev in ["PATH", "HOME", "USER", "SHELL", "LANG", "LD_LIBRARY_PATH", "JAVA_HOME", "GOPATH", "CARGO_HOME", "PYTHONPATH"] is
+                    if ev == varname is
+                        let d: Diag = diag_span(diag_hint("`%" + varname + "` to zmienna lokalna HL — uzyj `=>` dla exportu"), line_no, raw_line.index_of("%") + 1, trimmed.len())
+                        diags.push(diag_sug(d, "zamien na: `=> " + varname + " = <wartosc>`"))
+                    end
+                end
+            end
+        end
+        check_missing_dep(trimmed, line_no, declared, diags)
+    end
+    return diags
+end
+
+pub fn lint_gen(source: string) -> [Diag] is
+    let diags: [Diag] = []
+    let g: parser_gen::Gen = parser_gen::extract_gen(source)
+    if g.err != "" is
+        diags.push(diag_sug(diag_error("nieprawidlowa deklaracja gena: " + g.err), "poprawna skladnia: `using <gen 2>`  (max gen: " + to_string(parser_gen::HL_MAX_GEN) + ")"))
+        return diags
+    end
+    let mut seen_code: bool = false
+    let mut idx: int = 0
+    for raw in str::split(source, "\n") is
+        idx += 1
+        let t: string = str::trim(raw)
+        if t.starts_with("#!") || t.starts_with(";;") || t.starts_with("///") || t.starts_with("//") || t == "" is continue end
+        if t.starts_with("using") is
+            if seen_code is
+                diags.push(diag_sug(diag_span(diag_warning("deklaracja `using` po kodzie — gen moze nie byc uwzgledniony"), idx, 1, t.len()), "umies `using <gen N>` na samym poczatku pliku"))
+            end
+            continue
+        end
+        seen_code = true
+    end
+    return diags
+end
+
+;; błąd parsera/leksera (komunikat tekstowy) -> Diag z odpowiednią sugestią
+pub fn parse_error_to_diag(msg: string, line: int, col: int) -> Diag is
+    let mut d: Diag = diag_error(msg)
+    if msg.contains("Niezamknięty string") is
+        d = diag_sug(diag_span(diag_error("niezamkniety string"), line, 1, 1), "dodaj `\"` na koncu stringa")
+    elsif msg.contains("Nieoczekiwany znak") is
+        d = diag_sug(diag_span(diag_error(msg), line, col, 1), "usun lub zastap nieznany znak")
+    elsif msg.contains("Brakujące 'done'") is
+        d = diag_sug(diag_error("brakujace `done` — blok nie jest zamkniety"), "dodaj `done` na koncu bloku")
+    elsif msg.contains("Brakujące ']'") is
+        d = diag_sug(diag_error("brakujace `]` — lista eksportu nie jest zamknieta"), "dodaj `]` na koncu listy")
+    elsif msg.contains("deklaracji gena") is
+        d = diag_sug(diag_error(msg), "poprawna skladnia: `using <gen 2>`")
+    elsif msg.contains("Nieoczekiwany token") is
+        d = diag_sug(diag_error(msg), "sprawdz skladnie — kazda linia powinna zaczynac sie od operatora")
+    end
+    return d
+end
+
+pub fn error_to_diag(msg: string) -> Diag is
+    let parts: [string] = str::split(msg, "\n")
+    let mut d: Diag = diag_error(parts[0])
+    if parts.len() > 1 is
+        let mut rest: [string] = []
+        let mut i: int = 1
+        while i < parts.len() is
+            rest.push(parts[i])
+            i += 1
+        end
+        d = diag_note(d, str::trim(str::join(rest, "\n")))
+    end
+    return d
+end
