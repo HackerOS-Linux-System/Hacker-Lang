@@ -1,0 +1,387 @@
+using "2026"
+;; parser_ast — drzewo składniowe Hacker Lang (port source-code/parser/src/ast.rs).
+;; Zamiast `serde` wszystko jest zwykłymi strukturami/enumami H#; serializacja do
+;; bytecode'u robi `compiler_serialize`, a nie derive.
+
+use "std -> strings" from "str"
+
+;; ── typy zmiennych (gen 2) ───────────────────────────────────────────────────
+enum VarType is
+    TString
+    TInt
+    TFloat
+    TBool
+    TList
+    TMap
+    TAny
+end
+
+pub fn vartype_from_str(s: string) -> VarType is
+    let t: string = str::trim(s)
+    if t == "str" || t == "string" is return VarType::TString end
+    if t == "int" is return VarType::TInt end
+    if t == "float" is return VarType::TFloat end
+    if t == "bool" is return VarType::TBool end
+    if t == "list" is return VarType::TList end
+    if t == "map" is return VarType::TMap end
+    return VarType::TAny
+end
+
+pub fn vartype_is_any(t: VarType) -> bool is
+    match t is
+        VarType::TAny => return true
+        _ => return false
+    end
+    return false
+end
+
+;; ── interpolacja ─────────────────────────────────────────────────────────────
+enum StringPart is
+    Literal(string)
+    Var(string)
+    DynVar([StringPart])
+end
+
+;; ── tryby komend ─────────────────────────────────────────────────────────────
+enum CommandMode is
+    Plain
+    Sudo
+    Isolated
+    IsolatedSudo
+    WithVars
+    WithVarsSudo
+    WithVarsIsolated
+    Builtin
+end
+
+enum ConditionKind is
+    CondOk
+    CondErr
+end
+
+;; ── runtime `_>` (extern system) ─────────────────────────────────────────────
+enum ExternRuntime is
+    RtShell
+    RtPython
+    RtJava
+    RtElf
+    RtSo
+end
+
+;; ── rozmiar areny ────────────────────────────────────────────────────────────
+struct ArenaSize is
+    pub size: int
+end
+
+pub fn arena_default() -> ArenaSize is
+    return ArenaSize { size: 4096 }
+end
+
+;; "4096", "4k", "64k", "1m", "256"
+pub fn arena_parse(s: string) -> ArenaSize is
+    let t: string = str::to_lower(str::trim(s))
+    if t == "" is return arena_default() end
+    if t.ends_with("k") is
+        let num: string = str::trim(str::slice(t, 0, t.len() - 1))
+        if str::is_numeric(num) is return ArenaSize { size: str_to_int_safe(num) * 1024 } end
+    end
+    if t.ends_with("m") is
+        let num: string = str::trim(str::slice(t, 0, t.len() - 1))
+        if str::is_numeric(num) is return ArenaSize { size: str_to_int_safe(num) * 1048576 } end
+    end
+    if str::is_numeric(t) is return ArenaSize { size: str_to_int_safe(t) } end
+    return arena_default()
+end
+
+pub fn arena_display(a: ArenaSize) -> string is
+    let b: int = a.size
+    if b >= 1048576 && b % 1048576 == 0 is return to_string(b / 1048576) + "m" end
+    if b >= 1024 && b % 1024 == 0 is return to_string(b / 1024) + "k" end
+    return to_string(b)
+end
+
+pub fn str_to_int_safe(s: string) -> int is
+    let t: string = str::trim(s)
+    if t == "" is return 0 end
+    let mut i: int = 0
+    let mut neg: bool = false
+    if byte_at(t, 0) == 45 is
+        neg = true
+        i = 1
+    end
+    let mut acc: int = 0
+    while i < t.len() is
+        let c: int = byte_at(t, i)
+        if c < 48 || c > 57 is return 0 end
+        acc = acc * 10 + (c - 48)
+        i += 1
+    end
+    if neg is return 0 - acc end
+    return acc
+end
+
+;; czy napis to poprawna liczba całkowita ze znakiem
+pub fn is_int_str(s: string) -> bool is
+    let t: string = str::trim(s)
+    if t == "" is return false end
+    let mut i: int = 0
+    if byte_at(t, 0) == 45 && t.len() > 1 is i = 1 end
+    while i < t.len() is
+        let c: int = byte_at(t, i)
+        if c < 48 || c > 57 is return false end
+        i += 1
+    end
+    return true
+end
+
+;; czy napis to liczba zmiennoprzecinkowa (cyfry, opcjonalnie jedna kropka)
+pub fn is_float_str(s: string) -> bool is
+    let t: string = str::trim(s)
+    if t == "" is return false end
+    let mut i: int = 0
+    let mut dots: int = 0
+    let mut digits: int = 0
+    if byte_at(t, 0) == 45 || byte_at(t, 0) == 43 is i = 1 end
+    while i < t.len() is
+        let c: int = byte_at(t, i)
+        if c == 46 is dots += 1
+        elsif c >= 48 && c <= 57 is digits += 1
+        else is return false end
+        i += 1
+    end
+    return dots <= 1 && digits > 0
+end
+
+;; ── HackerOS API (`||`) ──────────────────────────────────────────────────────
+;; Jedno źródło prawdy: (nazwa w kodzie .hl, nazwa binarki). Nazwa binarki NIE ma spacji.
+pub fn tool_catalog() -> [[string]] is
+    return [
+        ["H#", "H#"], ["hco", "hco"], ["hacker", "hacker"], ["hsh", "hsh"],
+        ["Blue-Environment", "Blue-Environment"], ["hnm", "hnm"], ["hpm", "hpm"],
+        ["hedit", "hedit"], ["ngt", "ngt"], ["getit", "getit"], ["hdev", "hdev"],
+        ["a", "a"], ["chker", "chker"], ["isolator", "isolator"],
+        ["hackeros-steam", "hackeros-steam"], ["gameframe", "gameframe"], ["hup", "hup"],
+        ["hackeros-builder", "hackeros-builder"],
+        ["cybersecurity-tools", "cybersecurity-tools"], ["hammer", "hammer"],
+        ["HackerScript", "hackerscript"], ["bit", "bit"], ["HWDE", "hwde"], ["hlib", "hlib"],
+        ["Hacker Mode", "hacker-mode"], ["gaming-cli", "gaming-cli"],
+        ["HackerOS Comp", "hackeros-comp"], ["HackerOS Snapshots", "hackeros-snapshots"],
+        ["HackerOS TV", "hackeros-tv"], ["HexAi", "hexai"], ["Proton Manager", "proton-manager"],
+        ["HackerOS Kernel", "hackeros-kernel"], ["Hacker Term", "hacker-term"],
+        ["HackerOS Welcome", "hackeros-welcome"], ["HackerOS Games", "hackeros-games"],
+        ["HDM", "hdm"], ["HackerOS Educator", "hackeros-educator"],
+        ["Hacker Launcher", "hacker-launcher"], ["HackerOS Store", "hackeros-store"],
+        ["HackerOS", "hackeros"]
+    ]
+end
+
+;; Narzędzia usunięte z API: (nazwa małymi literami, powód)
+pub fn removed_tools() -> [[string]] is
+    return [
+        ["hpkg", "narzędzie zostało usunięte z HackerOS API"],
+        ["anvil", "narzędzie zostało usunięte z HackerOS API"],
+        ["hbuild", "narzędzie zostało usunięte z HackerOS API"],
+        ["lpm", "narzędzie zostało usunięte z HackerOS API"],
+        ["ulb", "narzędzie zostało usunięte z HackerOS API"],
+        ["eiq", "zastąpione przez `|| cybersecurity-tools`"]
+    ]
+end
+
+pub fn normalize_tool_name(s: string) -> string is
+    return str::to_lower(str::join(str::split_whitespace(s), " "))
+end
+
+;; Narzędzie zachowuje obie nazwy: `display` (jak w kodzie) i `binary` (uruchamiana).
+struct HackerOsTool is
+    pub display: string
+    pub binary: string
+    pub known: bool
+end
+
+pub fn tool_from_str(s: string) -> HackerOsTool is
+    let n: string = normalize_tool_name(s)
+    for e in tool_catalog() is
+        if str::to_lower(e[0]) == n is
+            return HackerOsTool { display: e[0], binary: e[1], known: true }
+        end
+    end
+    let t: string = str::trim(s)
+    return HackerOsTool { display: t, binary: t, known: false }
+end
+
+pub fn tool_removed_reason(name: string) -> string is
+    let n: string = normalize_tool_name(name)
+    for e in removed_tools() is
+        if e[0] == n is return e[1] end
+    end
+    return ""
+end
+
+;; Długość (w bajtach) najdłuższej znanej nazwy narzędzia będącej początkiem `rest`;
+;; nazwa musi kończyć się spacją lub końcem linii. -1 gdy brak.
+pub fn tool_longest_prefix(rest: string) -> int is
+    let lower: string = str::to_lower(rest)
+    let mut best: int = -1
+    for e in tool_catalog() is
+        let n: string = str::to_lower(e[0])
+        if lower.starts_with(n) is
+            let mut boundary: bool = true
+            if lower.len() > n.len() is
+                let c: int = byte_at(lower, n.len())
+                boundary = (c == 32 || c == 9 || c == 13)
+            end
+            if boundary && e[0].len() > best is best = e[0].len() end
+        end
+    end
+    return best
+end
+
+;; ── wartości ─────────────────────────────────────────────────────────────────
+enum VarValue is
+    VString(string)
+    VNumber(f64)
+    VBool(bool)
+    VCmdOutput(string)
+    VInterpolated([StringPart])
+    VInt(int)
+    VFloat(f64)
+    VList([VarValue])
+    VMap([[string]])
+    VArithmetic(string)
+end
+
+enum ExportValue is
+    ExpSingle([StringPart])
+    ExpList([[StringPart]])
+end
+
+struct MatchArm is
+    pub pattern: string
+    pub body: [Node]
+end
+
+;; ── węzły ────────────────────────────────────────────────────────────────────
+enum Node is
+    Print([StringPart])
+    QuickCall(string, [StringPart])
+    QuickPipeToVar(string, [StringPart], string)
+    Command(string, CommandMode, bool)
+    BuiltinCmd(string)
+    BuiltinPipeToVar(string, string)
+    HshCommand(string)
+    Background(string)
+    RepeatN(int, [Node])
+    VarDecl(string, VarType, VarValue)
+    Export(string, ExportValue)
+    VarRef(string)
+    Dependency(string, string)
+    Import(string, string)
+    FileImport(string, string)
+    DirImport(string)
+    FuncDef(string, [Node])
+    FuncCall(string)
+    ArenaFuncDef(string, ArenaSize, [Node])
+    ArenaFuncCall(string, [StringPart])
+    Conditional(ConditionKind, [Node])
+    ForIn(string, [StringPart], [Node])
+    WhileLoop([StringPart], [Node])
+    MatchExpr([StringPart], [MatchArm])
+    Arithmetic(string, string)
+    PipeToVar(string, CommandMode, string)
+    HackerOsApi(HackerOsTool, [StringPart])
+    Goroutine(string, [Node])
+    ChannelOp(string)
+    Channel(string)
+    BlockComment(string)
+    DocComment(string)
+    LineComment(string)
+    Block([Node])
+    ExternDef(string, ExternRuntime, [Node])
+end
+
+pub fn node_is_comment(n: Node) -> bool is
+    match n is
+        Node::LineComment(_) => return true
+        Node::DocComment(_) => return true
+        Node::BlockComment(_) => return true
+        _ => return false
+    end
+    return false
+end
+
+;; ── interpolacja: @zmienna / @{wyrażenie} / @a@b ─────────────────────────────
+fn is_name_start(c: int) -> bool is
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+end
+
+fn is_name_char(c: int) -> bool is
+    return is_name_start(c) || (c >= 48 && c <= 57)
+end
+
+pub fn parse_string_parts(s: string) -> [StringPart] is
+    let mut parts: [StringPart] = []
+    let mut lit: string = ""
+    let n: int = s.len()
+    let mut i: int = 0
+    while i < n is
+        let c: int = byte_at(s, i)
+        if c == 64 && i + 1 < n is
+            let nx: int = byte_at(s, i + 1)
+            if nx == 123 is
+                if lit != "" is
+                    parts.push(StringPart::Literal(lit))
+                    lit = ""
+                end
+                i += 2
+                let start: int = i
+                while i < n && byte_at(s, i) != 125 is i += 1 end
+                let inner: string = str::slice(s, start, i)
+                if i < n is i += 1 end
+                parts.push(StringPart::DynVar(parse_string_parts(inner)))
+                continue
+            end
+            if is_name_start(nx) && nx < 128 is
+                if lit != "" is
+                    parts.push(StringPart::Literal(lit))
+                    lit = ""
+                end
+                i += 1
+                let start: int = i
+                while i < n && is_name_char(byte_at(s, i)) && byte_at(s, i) < 128 is i += 1 end
+                let var_name: string = str::slice(s, start, i)
+                ;; compound ref: @arg@_i
+                if i + 1 < n && byte_at(s, i) == 64 && is_name_start(byte_at(s, i + 1)) && byte_at(s, i + 1) < 128 is
+                    let mut dyn_parts: [StringPart] = [StringPart::Var(var_name)]
+                    while i + 1 < n && byte_at(s, i) == 64 && is_name_start(byte_at(s, i + 1)) && byte_at(s, i + 1) < 128 is
+                        i += 1
+                        let s2: int = i
+                        while i < n && is_name_char(byte_at(s, i)) && byte_at(s, i) < 128 is i += 1 end
+                        dyn_parts.push(StringPart::Var(str::slice(s, s2, i)))
+                    end
+                    parts.push(StringPart::DynVar(dyn_parts))
+                else is
+                    parts.push(StringPart::Var(var_name))
+                end
+                continue
+            end
+        end
+        lit = lit + str_from_byte(c)
+        i += 1
+    end
+    if lit != "" is parts.push(StringPart::Literal(lit)) end
+    return parts
+end
+
+fn write_no_op() is
+end
+
+pub fn parts_has_vars(parts: [StringPart]) -> bool is
+    for p in parts is
+        match p is
+            StringPart::Var(_) => return true
+            StringPart::DynVar(_) => return true
+            _ => write_no_op()
+        end
+    end
+    return false
+end
