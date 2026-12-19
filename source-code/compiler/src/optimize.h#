@@ -1,0 +1,329 @@
+using "2026"
+;; compiler_optimize — optymalizator bytecode'u (port compiler/src/optimize.rs).
+;; Przebiegi (w kolejności): constant folding → dead-branch elimination → jump threading →
+;; dead-store elimination → Nop elimination (z przeliczeniem skoków) → strip SourceLine.
+use "std -> conv" from "conv"
+mod compiler_bytecode
+
+fn is_jump(op: compiler_bytecode::Op) -> bool is
+    return op == compiler_bytecode::Op::Jump || op == compiler_bytecode::Op::JumpIfFalse || op == compiler_bytecode::Op::JumpIfTrue
+end
+
+fn jump_target(i: compiler_bytecode::Insn) -> int is
+    if i.op == compiler_bytecode::Op::Jump is return i.a end
+    if i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue is return i.b end
+    if i.op == compiler_bytecode::Op::ForInNext is return i.c end
+    return -1
+end
+
+;; zbiór celów skoków i początków funkcji jako tablica bool
+fn targets_of(m: compiler_bytecode::Module) -> [bool] is
+    let mut t: [bool] = []
+    let mut k: int = 0
+    while k <= m.insns.len() is
+        t.push(false)
+        k += 1
+    end
+    for i in m.insns is
+        let tg: int = jump_target(i)
+        if tg >= 0 && tg <= m.insns.len() is t[tg] = true end
+    end
+    for f in m.funcs is
+        if f.start <= m.insns.len() is t[f.start] = true end
+    end
+    return t
+end
+
+;; rejestr zapisywany przez instrukcję (-1 = brak)
+fn dst_of(i: compiler_bytecode::Insn) -> int is
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::LoadStr || op == compiler_bytecode::Op::LoadNum || op == compiler_bytecode::Op::LoadBool || op == compiler_bytecode::Op::LoadNil is return i.a end
+    if op == compiler_bytecode::Op::GetVar || op == compiler_bytecode::Op::GetVarDyn is return i.a end
+    if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod || op == compiler_bytecode::Op::Neg is return i.a end
+    if op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is return i.a end
+    if op == compiler_bytecode::Op::ToString || op == compiler_bytecode::Op::ToNumber || op == compiler_bytecode::Op::Truthy || op == compiler_bytecode::Op::Concat is return i.a end
+    if op == compiler_bytecode::Op::CallQuick || op == compiler_bytecode::Op::ExecCmd || op == compiler_bytecode::Op::HackerOsCall is return i.c end
+    if op == compiler_bytecode::Op::ExecCapture is return i.c end
+    if op == compiler_bytecode::Op::ForInStart is return i.a end
+    if op == compiler_bytecode::Op::ForInNext is return i.b end
+    return -1
+end
+
+fn is_pure(i: compiler_bytecode::Insn) -> bool is
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::LoadStr is return true end
+    if op == compiler_bytecode::Op::LoadNum is return true end
+    if op == compiler_bytecode::Op::LoadBool is return true end
+    if op == compiler_bytecode::Op::LoadNil is return true end
+    if op == compiler_bytecode::Op::GetVar is return true end
+    if op == compiler_bytecode::Op::GetVarDyn is return true end
+    if op == compiler_bytecode::Op::Add is return true end
+    if op == compiler_bytecode::Op::Sub is return true end
+    if op == compiler_bytecode::Op::Mul is return true end
+    if op == compiler_bytecode::Op::Div is return true end
+    if op == compiler_bytecode::Op::Mod is return true end
+    if op == compiler_bytecode::Op::Neg is return true end
+    if op == compiler_bytecode::Op::CmpEq is return true end
+    if op == compiler_bytecode::Op::CmpNe is return true end
+    if op == compiler_bytecode::Op::CmpLt is return true end
+    if op == compiler_bytecode::Op::CmpLe is return true end
+    if op == compiler_bytecode::Op::CmpGt is return true end
+    if op == compiler_bytecode::Op::CmpGe is return true end
+    if op == compiler_bytecode::Op::ToString is return true end
+    if op == compiler_bytecode::Op::ToNumber is return true end
+    if op == compiler_bytecode::Op::Truthy is return true end
+    if op == compiler_bytecode::Op::Concat is return true end
+    return false
+end
+
+fn reads_of(i: compiler_bytecode::Insn) -> [int] is
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::GetVarDyn || op == compiler_bytecode::Op::SetVar || op == compiler_bytecode::Op::SetEnv is return [i.b] end
+    if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod is return [i.b, i.c] end
+    if op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is return [i.b, i.c] end
+    if op == compiler_bytecode::Op::Neg || op == compiler_bytecode::Op::ToString || op == compiler_bytecode::Op::ToNumber || op == compiler_bytecode::Op::Truthy is return [i.b] end
+    if op == compiler_bytecode::Op::Concat is return i.regs end
+    if op == compiler_bytecode::Op::JumpIfFalse || op == compiler_bytecode::Op::JumpIfTrue is return [i.a] end
+    if op == compiler_bytecode::Op::Return is
+        if i.a >= 0 is return [i.a] end
+        return []
+    end
+    if op == compiler_bytecode::Op::CallQuick || op == compiler_bytecode::Op::HackerOsCall is return [i.b] end
+    if op == compiler_bytecode::Op::ExecCmd || op == compiler_bytecode::Op::ExecCapture || op == compiler_bytecode::Op::Print is return [i.a] end
+    if op == compiler_bytecode::Op::ForInStart is return [i.b] end
+    if op == compiler_bytecode::Op::ForInNext is return [i.a] end
+    return []
+end
+
+;; ── 1. constant folding ──────────────────────────────────────────────────────
+fn pass_fold(m: compiler_bytecode::Module) is
+    let tg: [bool] = targets_of(m)
+    let nregs: int = m.main_regs + 8
+    let mut kind: [int] = []     ;; 0 = nieznany, 1 = liczba, 2 = bool
+    let mut val: [f64] = []
+    let mut k: int = 0
+    while k < nregs is
+        kind.push(0)
+        val.push(0.0)
+        k += 1
+    end
+    let mut pc: int = 0
+    while pc < m.insns.len() is
+        if tg[pc] is
+            let mut z: int = 0
+            while z < nregs is
+                kind[z] = 0
+                z += 1
+            end
+        end
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        let op: compiler_bytecode::Op = i.op
+        let d: int = dst_of(i)
+        let mut folded: bool = false
+        if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod is
+            if i.b < nregs && i.c < nregs && kind[i.b] == 1 && kind[i.c] == 1 is
+                let x: f64 = val[i.b]
+                let y: f64 = val[i.c]
+                let mut r: f64 = 0.0
+                if op == compiler_bytecode::Op::Add is r = x + y
+                elsif op == compiler_bytecode::Op::Sub is r = x - y
+                elsif op == compiler_bytecode::Op::Mul is r = x * y
+                elsif op == compiler_bytecode::Op::Div is
+                    if y != 0.0 is r = x / y end
+                else is
+                    if y != 0.0 is r = (conv::float_to_int(x) % conv::float_to_int(y)) + 0.0 end
+                end
+                m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::LoadNum, i.a, compiler_bytecode::add_num(m, r), 0, 0)
+                kind[d] = 1
+                val[d] = r
+                folded = true
+            end
+        elsif op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe || op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is
+            if i.b < nregs && i.c < nregs && kind[i.b] == 1 && kind[i.c] == 1 is
+                let x: f64 = val[i.b]
+                let y: f64 = val[i.c]
+                let mut r: bool = false
+                if op == compiler_bytecode::Op::CmpEq is r = x == y
+                elsif op == compiler_bytecode::Op::CmpNe is r = x != y
+                elsif op == compiler_bytecode::Op::CmpLt is r = x < y
+                elsif op == compiler_bytecode::Op::CmpLe is r = x <= y
+                elsif op == compiler_bytecode::Op::CmpGt is r = x > y
+                else is r = x >= y end
+                let mut bv: int = 0
+                if r is bv = 1 end
+                m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::LoadBool, i.a, bv, 0, 0)
+                kind[d] = 2
+                val[d] = bv + 0.0
+                folded = true
+            end
+        elsif op == compiler_bytecode::Op::ToNumber is
+            if i.b < nregs && kind[i.b] == 1 is
+                m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::LoadNum, i.a, compiler_bytecode::add_num(m, val[i.b]), 0, 0)
+                kind[d] = 1
+                val[d] = val[i.b]
+                folded = true
+            end
+        elsif op == compiler_bytecode::Op::Truthy is
+            if i.b < nregs && (kind[i.b] == 1 || kind[i.b] == 2) is
+                let mut bv: int = 0
+                if val[i.b] != 0.0 is bv = 1 end
+                m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::LoadBool, i.a, bv, 0, 0)
+                kind[d] = 2
+                val[d] = bv + 0.0
+                folded = true
+            end
+        end
+        if !folded is
+            if op == compiler_bytecode::Op::LoadNum is
+                kind[i.a] = 1
+                val[i.a] = m.numbers[i.b]
+            elsif op == compiler_bytecode::Op::LoadBool is
+                kind[i.a] = 2
+                val[i.a] = i.b + 0.0
+            elsif d >= 0 && d < nregs is
+                kind[d] = 0
+            end
+        end
+        pc += 1
+    end
+end
+
+;; ── 2. dead branch elimination ───────────────────────────────────────────────
+fn pass_dead_branch(m: compiler_bytecode::Module) is
+    let tg: [bool] = targets_of(m)
+    let mut pc: int = 0
+    while pc < m.insns.len() is
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        if i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue is
+            let mut back: int = pc - 1
+            let mut found: int = -1
+            let mut known: int = 0
+            while back >= 0 && pc - back <= 8 is
+                let p: compiler_bytecode::Insn = m.insns[back]
+                if dst_of(p) == i.a is
+                    if p.op == compiler_bytecode::Op::LoadBool is
+                        found = back
+                        known = p.b
+                    end
+                    break
+                end
+                if tg[back] is break end
+                back -= 1
+            end
+            if found >= 0 is
+                ;; cel skoku nie może wskazywać do środka (found, pc]
+                let mut inside: bool = false
+                let mut q: int = found + 1
+                while q <= pc is
+                    if tg[q] is inside = true end
+                    q += 1
+                end
+                if !inside is
+                    let taken: bool = (i.op == compiler_bytecode::Op::JumpIfFalse && known == 0) || (i.op == compiler_bytecode::Op::JumpIfTrue && known == 1)
+                    if taken is m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::Jump, i.b, 0, 0, 0)
+                    else is m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::Nop, 0, 0, 0, 0) end
+                end
+            end
+        end
+        pc += 1
+    end
+end
+
+;; ── 3. jump threading ────────────────────────────────────────────────────────
+fn pass_jump_thread(m: compiler_bytecode::Module) is
+    let n: int = m.insns.len()
+    let mut pc: int = 0
+    while pc < n is
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        if i.op == compiler_bytecode::Op::Jump is
+            let mut t: int = i.a
+            let mut hops: int = 0
+            while hops < 16 && t < n && m.insns[t].op == compiler_bytecode::Op::Jump && m.insns[t].a != t is
+                t = m.insns[t].a
+                hops += 1
+            end
+            i.a = t
+            m.insns[pc] = i
+        end
+        pc += 1
+    end
+end
+
+;; ── 4. dead store elimination ────────────────────────────────────────────────
+fn pass_dead_store(m: compiler_bytecode::Module) is
+    let tg: [bool] = targets_of(m)
+    let nregs: int = m.main_regs + 8
+    let mut pending: [int] = []
+    let mut k: int = 0
+    while k < nregs is
+        pending.push(-1)
+        k += 1
+    end
+    let mut pc: int = 0
+    while pc < m.insns.len() is
+        let i: compiler_bytecode::Insn = m.insns[pc]
+        let mut clear: bool = tg[pc] || is_jump(i.op) || i.op == compiler_bytecode::Op::CallFunc || i.op == compiler_bytecode::Op::Return || i.op == compiler_bytecode::Op::ForInNext
+        for r in reads_of(i) is
+            if r >= 0 && r < nregs is pending[r] = -1 end
+        end
+        if clear is
+            let mut z: int = 0
+            while z < nregs is
+                pending[z] = -1
+                z += 1
+            end
+        end
+        let d: int = dst_of(i)
+        if d >= 0 && d < nregs is
+            if pending[d] >= 0 is m.insns[pending[d]] = compiler_bytecode::insn(compiler_bytecode::Op::Nop, 0, 0, 0, 0) end
+            if is_pure(i) && !clear is pending[d] = pc else is pending[d] = -1 end
+        end
+        if i.op == compiler_bytecode::Op::ExecCapture && i.d >= 0 && i.d < nregs is pending[i.d] = -1 end
+        pc += 1
+    end
+end
+
+;; ── 5. Nop elimination (z przeliczeniem skoków) ──────────────────────────────
+fn pass_nop_elim(m: compiler_bytecode::Module) is
+    let n: int = m.insns.len()
+    let mut map: [int] = []
+    let mut kept: [compiler_bytecode::Insn] = []
+    let mut pc: int = 0
+    while pc < n is
+        map.push(kept.len())
+        if m.insns[pc].op != compiler_bytecode::Op::Nop is kept.push(m.insns[pc]) end
+        pc += 1
+    end
+    map.push(kept.len())
+    for i in kept is
+        if i.op == compiler_bytecode::Op::Jump is i.a = map[i.a]
+        elsif i.op == compiler_bytecode::Op::JumpIfFalse || i.op == compiler_bytecode::Op::JumpIfTrue is i.b = map[i.b]
+        elsif i.op == compiler_bytecode::Op::ForInNext is i.c = map[i.c] end
+    end
+    for f in m.funcs is
+        let s: int = map[f.start]
+        let e: int = map[f.start + f.count]
+        f.start = s
+        f.count = e - s
+    end
+    m.insns = kept
+end
+
+;; ── 6. strip SourceLine ──────────────────────────────────────────────────────
+fn pass_strip_lines(m: compiler_bytecode::Module) is
+    let mut pc: int = 0
+    while pc < m.insns.len() is
+        if m.insns[pc].op == compiler_bytecode::Op::SourceLine is m.insns[pc] = compiler_bytecode::insn(compiler_bytecode::Op::Nop, 0, 0, 0, 0) end
+        pc += 1
+    end
+    pass_nop_elim(m)
+end
+
+pub fn optimize_module(m: compiler_bytecode::Module) is
+    pass_fold(m)
+    pass_dead_branch(m)
+    pass_jump_thread(m)
+    pass_dead_store(m)
+    pass_nop_elim(m)
+    pass_strip_lines(m)
+end
