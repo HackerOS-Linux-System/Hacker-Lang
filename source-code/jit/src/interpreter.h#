@@ -1,0 +1,452 @@
+using "2026"
+;; jit_interpreter — interpreter bytecode'u z hot-path JIT (port jit/src/interpreter.rs).
+;; Pętle numeryczne (trace) i funkcje są kompilowane przez Cranelift (jit_engine); reszta
+;; to zwykły interpreter rejestrowy.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> conv" from "conv"
+mod parser_ast
+mod parser_parser
+mod parser_gen
+mod core_env
+mod core_sys
+mod core_quick
+mod core_exec
+mod core_extern
+mod coreutils_lib
+mod core_hk
+mod compiler_bytecode
+mod jit_runtime
+mod jit_engine
+
+struct VmErr is
+    pub msg: string
+end
+
+struct Vm is
+    pub m: compiler_bytecode::Module
+    pub st: jit_runtime::State
+    pub err: string
+    pub exit_set: bool
+    pub eng: jit_engine::Engine
+    pub counts: [int]
+end
+
+pub fn vm_new(m: compiler_bytecode::Module) -> Vm is
+    let st: jit_runtime::State = jit_runtime::state_new(m.main_regs + 16)
+    let mut counts: [int] = []
+    let mut i: int = 0
+    while i < m.insns.len() + 1 is
+        counts.push(0)
+        i += 1
+    end
+    return Vm { m: m, st: st, err: "", exit_set: false, eng: jit_engine::engine_new(), counts: counts }
+end
+
+fn cstr(vm: Vm, idx: int) -> string is
+    if idx >= 0 && idx < vm.m.strings.len() is return vm.m.strings[idx] end
+    return ""
+end
+
+fn sv(vm: Vm, name: string, v: jit_runtime::RVal) is
+    jit_runtime::set_var(vm.st, name, v)
+end
+
+pub fn init_hl_vars(vm: Vm) is
+    sv(vm, "HL_VERSION", jit_runtime::v_str("gen 2"))
+    sv(vm, "HL_OS", jit_runtime::v_str("HackerOS/Debian"))
+    sv(vm, "HL_GEN", jit_runtime::v_str(to_string(vm.m.gen)))
+end
+
+;; ── komendy ──────────────────────────────────────────────────────────────────
+fn wrap(cmd: string, mode: int) -> string is
+    let sudo: bool = mode == 1 || mode == 3 || mode == 5
+    let iso: bool = mode == 2 || mode == 3 || mode == 6
+    let inner: string = "bash -c " + core_sys::sq(cmd)
+    let pre: string = "unshare --mount --pid --net --fork -- "
+    if sudo && iso is return "sudo " + pre + inner end
+    if sudo is return "sudo " + inner end
+    if iso is return pre + inner end
+    return inner
+end
+
+struct CmdRes is
+    pub code: int
+    pub out: string
+end
+
+fn special_cmd(vm: Vm, cmd: string, capture: bool) -> CmdRes is
+    ;; zwraca code=-999 gdy to zwykła komenda
+    let none: CmdRes = CmdRes { code: -999, out: "" }
+    if cmd.starts_with("__extern__:") is
+        let rest: string = str::slice(cmd, 11, cmd.len())
+        let p: int = rest.index_of(":")
+        if p < 0 is return CmdRes { code: 1, out: "" } end
+        let rt: string = str::slice(rest, 0, p)
+        let file: string = str::slice(rest, p + 1, rest.len())
+        let env: core_env::Env = jit_runtime::to_env(vm.st)
+        let r: core_extern::ExtRes = core_extern::run_extern(file, parser_gen::runtime_from_str(rt), env)
+        if r.fatal != "" is
+            vm.err = r.fatal
+            return CmdRes { code: 1, out: "" }
+        end
+        return CmdRes { code: r.code, out: "" }
+    end
+    if cmd.starts_with("__hl_import__ ") || cmd.starts_with("__hl_dirimport__ ") is
+        let env: core_env::Env = jit_runtime::to_env(vm.st)
+        let mut node: parser_ast::Node = parser_ast::Node::FileImport(str::trim(str::slice(cmd, 14, cmd.len())), "")
+        if cmd.starts_with("__hl_dirimport__ ") is node = parser_ast::Node::DirImport(str::trim(str::slice(cmd, 17, cmd.len()))) end
+        let r: core_exec::ExecRes = core_exec::exec_node(node, env)
+        if r.fatal != "" is
+            vm.err = r.fatal
+            return CmdRes { code: 1, out: "" }
+        end
+        jit_runtime::from_env(vm.st, env)
+        return CmdRes { code: 0, out: "" }
+    end
+    if cmd.starts_with("& ") is
+        let r: core_sys::Run = core_sys::run_capture("sh -c " + core_sys::sq(str::slice(cmd, 2, cmd.len())) + " > /dev/null 2>&1 & echo $!")
+        sv(vm, "_bg_pid", jit_runtime::v_num(parser_ast::str_to_int_safe(core_sys::trim_nl(r.out)) + 0.0))
+        return CmdRes { code: 0, out: "" }
+    end
+    return none
+end
+
+fn run_cmd(vm: Vm, cmd0: string, mode: int, capture: bool) -> CmdRes is
+    let sp: CmdRes = special_cmd(vm, cmd0, capture)
+    if sp.code != -999 is return sp end
+    let cmd: string = str::trim(cmd0)
+    if mode == 7 is
+        let br: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(cmd, capture)
+        if br.err != "" is
+            core_sys::eprint("\x1b[31m[/>]\x1b[0m " + br.err)
+            return CmdRes { code: 1, out: "" }
+        end
+        return CmdRes { code: br.code, out: br.out }
+    end
+    let ec: int = core_exec::try_builtin_exit(cmd)
+    if ec >= 0 is exit(ec) end
+    let tc: int = core_exec::try_builtin_test(cmd)
+    if tc >= 0 is return CmdRes { code: tc, out: "" } end
+    if cmd == "cd" || cmd.starts_with("cd ") is
+        let mut target: string = str::trim(str::slice(cmd, 2, cmd.len()))
+        if target == "" is target = osenv::get("HOME") end
+        if !fs::is_dir(target) is
+            vm.err = "cd: nie można przejść do '" + target + "'"
+            return CmdRes { code: 1, out: "" }
+        end
+        fs::chdir(target)
+        return CmdRes { code: 0, out: "" }
+    end
+    if cmd == "" is return CmdRes { code: 0, out: "" } end
+    let full: string = wrap(cmd, mode)
+    if capture is
+        let r: core_sys::Run = core_sys::run_capture(full)
+        return CmdRes { code: r.code, out: r.out }
+    end
+    return CmdRes { code: core_sys::run_inherit(full), out: "" }
+end
+
+;; ── warunki Truthy (stringi → eval_condition_str) ────────────────────────────
+fn fl(s: string) -> f64 is
+    if parser_ast::is_float_str(s) is return conv::str_to_float(s) end
+    return 0.0
+end
+
+fn find_op(s: string, op: string) -> int is
+    let mut i: int = 0
+    while i + op.len() <= s.len() is
+        if str::slice(s, i, i + op.len()) == op is
+            if (op == ">" || op == "<") && i + 1 < s.len() && byte_at(s, i + 1) == 61 is
+                i += 1
+                continue
+            end
+            return i
+        end
+        i += 1
+    end
+    return -1
+end
+
+fn strip_dq(s: string) -> string is
+    let mut t: string = s
+    while t.starts_with("\"") is t = str::slice(t, 1, t.len()) end
+    while t.ends_with("\"") is t = str::slice(t, 0, t.len() - 1) end
+    return t
+end
+
+fn eval_condition_str(vm: Vm, cond0: string) -> bool is
+    let cond: string = str::trim(cond0)
+    if cond == "" || cond == "false" || cond == "0" is return false end
+    if cond == "true" || cond == "1" is return true end
+    for op in ["==", "!=", ">=", "<=", ">", "<"] is
+        let pos: int = find_op(cond, op)
+        if pos >= 0 is
+            let lv: string = str::trim(str::slice(cond, 0, pos))
+            let rv: string = strip_dq(str::trim(str::slice(cond, pos + op.len(), cond.len())))
+            if op == "==" is return lv == rv end
+            if op == "!=" is return lv != rv end
+            if op == ">=" is return fl(lv) >= fl(rv) end
+            if op == "<=" is return fl(lv) <= fl(rv) end
+            if op == ">" is return fl(lv) > fl(rv) end
+            return fl(lv) < fl(rv)
+        end
+    end
+    if cond.starts_with("@") is return jit_runtime::is_truthy(jit_runtime::get_var(vm.st, str::slice(cond, 1, cond.len()))) end
+    return core_sys::run_inherit("sh -c " + core_sys::sq(cond)) == 0
+end
+
+;; ── quick-funkcje ────────────────────────────────────────────────────────────
+fn set_status(vm: Vm, code: int) is
+    let st: jit_runtime::State = vm.st
+    st.last_exit = code
+    jit_runtime::set_var(st, "_last_exit_code", jit_runtime::v_num(code + 0.0))
+end
+
+fn quick_call(vm: Vm, name: string, arg: string, print_it: bool) -> string is
+    let args: [parser_ast::StringPart] = [parser_ast::StringPart::Literal(arg)]
+    let env: core_env::Env = jit_runtime::to_env(vm.st)
+    let cap: core_quick::QuickRes = core_quick::exec_quick_capture(name, args, env)
+    if cap.fatal == "" is
+        let out: string = core_env::value_to_string(core_env::get_var(env, "__quick_out"))
+        if print_it is write(out) end
+        set_status(vm, cap.code)
+        return out
+    end
+    let q: core_quick::QuickRes = core_quick::exec_quick(name, args, env)
+    if q.fatal != "" is vm.err = q.fatal end
+    jit_runtime::from_env(vm.st, env)
+    set_status(vm, q.code)
+    return ""
+end
+
+;; ── pętla wykonania ──────────────────────────────────────────────────────────
+;; sygnały: 0 = next, 1 = jump(target w vm_target), 2 = return, 3 = funcall
+struct Sig is
+    pub kind: int
+    pub target: int
+end
+
+fn nx() -> Sig is return Sig { kind: 0, target: 0 } end
+
+fn exec_insn(vm: Vm, pc: int) -> Sig is
+    if pc >= vm.m.insns.len() is return Sig { kind: 2, target: 0 } end
+    let i: compiler_bytecode::Insn = vm.m.insns[pc]
+    let st: jit_runtime::State = vm.st
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::Nop || op == compiler_bytecode::Op::SourceLine is return nx() end
+    if op == compiler_bytecode::Op::LoadStr is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(cstr(vm, i.b)))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::LoadNum is
+        let mut n: f64 = 0.0
+        if i.b < vm.m.numbers.len() is n = vm.m.numbers[i.b] end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(n))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::LoadBool is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(i.b != 0))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::LoadNil is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_nil())
+        return nx()
+    end
+    if op == compiler_bytecode::Op::GetVar is
+        jit_runtime::set_reg(st, i.a, jit_runtime::get_var(st, cstr(vm, i.b)))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::GetVarDyn is
+        jit_runtime::set_reg(st, i.a, jit_runtime::get_var(st, jit_runtime::to_str(jit_runtime::get_reg(st, i.b))))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::SetVar is
+        let v: jit_runtime::RVal = jit_runtime::get_reg(st, i.b)
+        let name: string = cstr(vm, i.a)
+        jit_runtime::set_var(st, name, v)
+        if name == "_last_exit_code" is st.last_exit = conv::float_to_int(jit_runtime::as_f64(v)) end
+        return nx()
+    end
+    if op == compiler_bytecode::Op::SetEnv is
+        jit_runtime::export_var(st, cstr(vm, i.a), jit_runtime::get_reg(st, i.b))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Add || op == compiler_bytecode::Op::Sub || op == compiler_bytecode::Op::Mul || op == compiler_bytecode::Op::Div || op == compiler_bytecode::Op::Mod is
+        let x: f64 = jit_runtime::as_f64(jit_runtime::get_reg(st, i.b))
+        let y: f64 = jit_runtime::as_f64(jit_runtime::get_reg(st, i.c))
+        let mut r: f64 = 0.0
+        if op == compiler_bytecode::Op::Add is r = x + y
+        elsif op == compiler_bytecode::Op::Sub is r = x - y
+        elsif op == compiler_bytecode::Op::Mul is r = x * y
+        elsif op == compiler_bytecode::Op::Div is
+            if y != 0.0 is r = x / y end
+        else is
+            let yi: int = conv::float_to_int(y)
+            if yi != 0 is r = (conv::float_to_int(x) % yi) + 0.0 end
+        end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(r))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Neg is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(0.0 - jit_runtime::as_f64(jit_runtime::get_reg(st, i.b))))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::CmpEq || op == compiler_bytecode::Op::CmpNe is
+        let eq: bool = jit_runtime::eq_val(jit_runtime::get_reg(st, i.b), jit_runtime::get_reg(st, i.c))
+        if op == compiler_bytecode::Op::CmpEq is jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(eq))
+        else is jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(!eq)) end
+        return nx()
+    end
+    if op == compiler_bytecode::Op::CmpLt || op == compiler_bytecode::Op::CmpLe || op == compiler_bytecode::Op::CmpGt || op == compiler_bytecode::Op::CmpGe is
+        let x: f64 = jit_runtime::as_f64(jit_runtime::get_reg(st, i.b))
+        let y: f64 = jit_runtime::as_f64(jit_runtime::get_reg(st, i.c))
+        let mut r: bool = false
+        if op == compiler_bytecode::Op::CmpLt is r = x < y
+        elsif op == compiler_bytecode::Op::CmpLe is r = x <= y
+        elsif op == compiler_bytecode::Op::CmpGt is r = x > y
+        else is r = x >= y end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(r))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ToString is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(jit_runtime::to_str(jit_runtime::get_reg(st, i.b))))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ToNumber is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(jit_runtime::as_f64(jit_runtime::get_reg(st, i.b))))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Truthy is
+        let v: jit_runtime::RVal = jit_runtime::get_reg(st, i.b)
+        let mut b: bool = false
+        if v.k == jit_runtime::K_STR is b = eval_condition_str(vm, v.s) else is b = jit_runtime::is_truthy(v) end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(b))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Concat is
+        let mut buf: string = ""
+        for r in i.regs is buf = buf + jit_runtime::to_str(jit_runtime::get_reg(st, r)) end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(buf))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Print is
+        let text: string = jit_runtime::to_str(jit_runtime::get_reg(st, i.a))
+        write(text)
+        return nx()
+    end
+    if op == compiler_bytecode::Op::JumpIfFalse is
+        if !jit_runtime::is_truthy(jit_runtime::get_reg(st, i.a)) is return Sig { kind: 1, target: i.b } end
+        return nx()
+    end
+    if op == compiler_bytecode::Op::JumpIfTrue is
+        if jit_runtime::is_truthy(jit_runtime::get_reg(st, i.a)) is return Sig { kind: 1, target: i.b } end
+        return nx()
+    end
+    if op == compiler_bytecode::Op::Jump is return Sig { kind: 1, target: i.a } end
+    if op == compiler_bytecode::Op::Return is return Sig { kind: 2, target: 0 } end
+    if op == compiler_bytecode::Op::CallFunc is return Sig { kind: 3, target: i.a } end
+    if op == compiler_bytecode::Op::CallQuick is
+        let res: string = quick_call(vm, cstr(vm, i.a), jit_runtime::to_str(jit_runtime::get_reg(st, i.b)), i.d == 1)
+        jit_runtime::set_reg(st, i.c, jit_runtime::v_str(res))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ExecCmd is
+        let r: CmdRes = run_cmd(vm, jit_runtime::to_str(jit_runtime::get_reg(st, i.a)), i.b, false)
+        jit_runtime::set_reg(st, i.c, jit_runtime::v_num(r.code + 0.0))
+        st.last_exit = r.code
+        jit_runtime::set_var(st, "_last_exit_code", jit_runtime::v_num(r.code + 0.0))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ExecCapture is
+        let r: CmdRes = run_cmd(vm, jit_runtime::to_str(jit_runtime::get_reg(st, i.a)), i.b, true)
+        jit_runtime::set_reg(st, i.c, jit_runtime::v_num(r.code + 0.0))
+        jit_runtime::set_reg(st, i.d, jit_runtime::v_str(str::trim(r.out)))
+        st.last_exit = r.code
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ForInStart is
+        jit_runtime::iter_start(st, i.a, str::split_whitespace(jit_runtime::to_str(jit_runtime::get_reg(st, i.b))))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::ForInNext is
+        let w: [string] = jit_runtime::iter_next(st, i.a)
+        if w.len() == 0 is
+            jit_runtime::iter_end(st, i.a)
+            return Sig { kind: 1, target: i.c }
+        end
+        jit_runtime::set_reg(st, i.b, jit_runtime::v_str(w[0]))
+        return nx()
+    end
+    if op == compiler_bytecode::Op::HackerOsCall is
+        let tool: string = cstr(vm, i.a)
+        let args: string = jit_runtime::to_str(jit_runtime::get_reg(st, i.b))
+        if !core_sys::is_installed(tool) is
+            core_sys::eprint("\x1b[33m[hl ||]\x1b[0m Narzędzie '" + tool + "' nie jest zainstalowane.")
+            jit_runtime::set_reg(st, i.c, jit_runtime::v_num(127.0))
+        else is
+            let mut cmd: string = tool
+            if args != "" is cmd = tool + " " + args end
+            let r: CmdRes = run_cmd(vm, cmd, 0, false)
+            jit_runtime::set_reg(st, i.c, jit_runtime::v_num(r.code + 0.0))
+        end
+        return nx()
+    end
+    return nx()
+end
+
+;; wykonaj [start,end); zwraca true gdy zakończono przez Return
+fn exec_block(vm: Vm, start: int, end_: int) -> bool is
+    let mut pc: int = start
+    while pc < end_ && vm.err == "" is
+        let i: compiler_bytecode::Insn = vm.m.insns[pc]
+        ;; hot-path: skok wstecz → licznik + trace JIT
+        if i.op == compiler_bytecode::Op::Jump && i.a < pc is
+            let target: int = i.a
+            let resume: int = jit_engine::on_back_edge(vm.eng, vm.m, vm.st, vm.counts, target, pc)
+            if resume >= 0 is
+                pc = resume
+                continue
+            end
+        end
+        let sg: Sig = exec_insn(vm, pc)
+        if sg.kind == 0 is pc += 1
+        elsif sg.kind == 1 is pc = sg.target
+        elsif sg.kind == 2 is return true
+        else is
+            exec_func(vm, sg.target)
+            pc += 1
+        end
+    end
+    return false
+end
+
+fn exec_func(vm: Vm, name_idx: int) is
+    if vm.st.call_depth >= jit_runtime::MAX_CALL_DEPTH is
+        vm.err = "Przekroczono maksymalną głębokość wywołań (" + to_string(jit_runtime::MAX_CALL_DEPTH) + ")"
+        return
+    end
+    let name: string = cstr(vm, name_idx)
+    let fi: int = compiler_bytecode::find_func(vm.m, name)
+    if fi < 0 is
+        vm.err = "Niezdefiniowana funkcja: '" + name + "'"
+        return
+    end
+    let f: compiler_bytecode::FuncEntry = vm.m.funcs[fi]
+    vm.st.call_depth += 1
+    exec_block(vm, f.start, f.start + f.count)
+    vm.st.call_depth -= 1
+end
+
+;; zwraca kod wyjścia; błąd w vm.err
+pub fn vm_run(vm: Vm) -> int is
+    init_hl_vars(vm)
+    exec_block(vm, 0, vm.m.insns.len())
+    if vm.err != "" is return 1 end
+    return vm.st.last_exit
+end
+
+pub fn jit_summary(vm: Vm) -> string is
+    return jit_engine::engine_summary(vm.eng)
+end
