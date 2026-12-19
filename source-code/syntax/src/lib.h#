@@ -1,0 +1,366 @@
+using "2026"
+;; syntax_lib — warstwa wersji składni (port source-code/syntax: version.rs, registry.rs,
+;; profiles.rs, prepare.rs). Rozwiązuje dyrektywy nagłówka pliku .hl:
+;;   using <gen N> | using <ROLLING> | using <HackerOS Vx.y> | using <not-default/nazwa>
+;;   gen <wersja-narzędzia>  |  take <HackerOS Vx.y/funkcja>
+;; i oddaje parserowi źródło z tymi samymi numerami linii (dyrektywy → `using <gen N>`/puste).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+mod parser_ast
+
+;; ── Version (major.minor[.patch]) ────────────────────────────────────────────
+struct Version is
+    pub major: int
+    pub minor: int
+    pub patch: int
+    pub parts: int
+    pub err: string
+end
+
+pub fn version_new(major: int, minor: int) -> Version is
+    return Version { major: major, minor: minor, patch: 0, parts: 2, err: "" }
+end
+
+pub fn version_parse_numeric(s0: string) -> Version is
+    let s: string = str::trim(s0)
+    if s == "" is return Version { major: 0, minor: 0, patch: 0, parts: 0, err: "pusta wersja" } end
+    let ps: [string] = str::split(s, ".")
+    if ps.len() > 3 is return Version { major: 0, minor: 0, patch: 0, parts: 0, err: "za dużo składników w wersji `" + s + "` (max major.minor.patch)" } end
+    let mut nums: [int] = [0, 0, 0]
+    let mut i: int = 0
+    while i < ps.len() is
+        if ps[i] == "" || !parser_ast::is_int_str(ps[i]) || ps[i].starts_with("-") is
+            return Version { major: 0, minor: 0, patch: 0, parts: 0, err: "niepoprawna wersja `" + s + "` — oczekiwano liczb rozdzielonych kropkami" }
+        end
+        nums[i] = parser_ast::str_to_int_safe(ps[i])
+        i += 1
+    end
+    return Version { major: nums[0], minor: nums[1], patch: nums[2], parts: ps.len(), err: "" }
+end
+
+pub fn version_parse_hackeros(s0: string) -> Version is
+    let s: string = str::trim(s0)
+    if s.starts_with("V") || s.starts_with("v") is return version_parse_numeric(str::slice(s, 1, s.len())) end
+    return version_parse_numeric(s)
+end
+
+pub fn version_cmp(a: Version, b: Version) -> int is
+    if a.major != b.major is
+        if a.major < b.major is return -1 end
+        return 1
+    end
+    if a.minor != b.minor is
+        if a.minor < b.minor is return -1 end
+        return 1
+    end
+    if a.patch != b.patch is
+        if a.patch < b.patch is return -1 end
+        return 1
+    end
+    return 0
+end
+
+pub fn version_display(v: Version) -> string is
+    let mut s: string = "V" + to_string(v.major)
+    if v.parts >= 2 is s = s + "." + to_string(v.minor) end
+    if v.parts >= 3 is s = s + "." + to_string(v.patch) end
+    return s
+end
+
+;; ── rejestr ──────────────────────────────────────────────────────────────────
+pub let SYN_MAX_GEN: int = 2
+pub let SYN_DEFAULT_GEN: int = 2
+
+pub fn oldest_syntax() -> Version is return version_new(4, 0) end
+pub fn gen1_final() -> Version is return version_new(4, 7) end
+pub fn gen2_start() -> Version is return version_new(5, 0) end
+pub fn latest_syntax() -> Version is return version_new(5, 1) end
+
+pub fn gen_for_version(v: Version) -> int is
+    if version_cmp(v, gen2_start()) < 0 is return 1 end
+    return 2
+end
+
+struct Resolved is
+    pub effective: Version
+    pub gen: int
+    pub clamped: bool
+    pub err: string
+end
+
+pub fn resolve_version(v: Version) -> Resolved is
+    if version_cmp(v, oldest_syntax()) < 0 is
+        return Resolved { effective: v, gen: 0, clamped: false, err: "składnia " + version_display(v) + " jest starsza niż najstarsza obsługiwana (" + version_display(oldest_syntax()) + ")" }
+    end
+    if version_cmp(v, latest_syntax()) > 0 is
+        return Resolved { effective: latest_syntax(), gen: gen_for_version(latest_syntax()), clamped: true, err: "" }
+    end
+    return Resolved { effective: v, gen: gen_for_version(v), clamped: false, err: "" }
+end
+
+;; (nazwa, aliasy, gen, since_major, since_minor, opis)
+pub fn features() -> [[string]] is
+    return [
+        ["goroutines", "coroutines,corountimes,async", "1", "4.0", "`:*` — anonimowa goroutine (współbieżność)"],
+        ["channels", "channel", "1", "4.0", "`:** kanal`, `*-- kanal` — kanały między goroutines"],
+        ["background", "bg", "1", "4.0", "`&` — komenda w tle, PID w @_bg_pid"],
+        ["hsh", "shell-run", "1", "4.0", "`*>` — komenda przez hsh -c"],
+        ["repeat", "times", "1", "4.0", "`_N` — powtórz N razy"],
+        ["import", "include", "1", "4.0", "`<<` — import pliku .hl"],
+        ["typed-vars", "types,typed", "2", "5.0", "`% x: int = 1` — zmienne z typem"],
+        ["arith", "arithmetic,math", "2", "5.0", "`$( a + b ) -> @x` — arytmetyka natywna"],
+        ["pipe-var", "pipe", "2", "5.0", "`> cmd |> @x` — wynik komendy do zmiennej"],
+        ["for-in", "foreach", "2", "5.0", "`@ x in ...` — pętla for-in"],
+        ["while", "while-loop", "2", "5.0", "`?~ warunek` — pętla while"],
+        ["switch", "match", "2", "5.0", "`? switch @x` — switch/case"],
+        ["hackeros-api", "api", "2", "5.0", "`|| narzędzie` — wywołania narzędzi HackerOS"],
+        ["named-goroutines", "named-coroutines", "2", "5.0", "`:* nazwa def` — goroutine z nazwą"],
+        ["arena", "arena-functions", "2", "5.0", "`:: nazwa <rozmiar> def` — funkcje areny"],
+        ["coreutils", "builtin-coreutils", "2", "5.0", "`/> narzędzie` — wbudowane coreutils"],
+        ["multiline-string", "multiline", "2", "5.0", "napisy wieloliniowe"],
+        ["extern", "extern-blocks", "2", "5.0", "bloki extern (shell, python, java, elf, so)"],
+        ["import-dir", "include-dir", "2", "5.0", "`<* katalog` — import katalogu"]
+    ]
+end
+
+;; zwraca indeks cechy lub -1
+pub fn find_feature(name: string) -> int is
+    let n: string = str::to_lower(str::trim(name))
+    let fs_: [[string]] = features()
+    let mut i: int = 0
+    while i < fs_.len() is
+        if fs_[i][0] == n || str::split(fs_[i][1], ",").contains(n) is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; ── profile (.syntax) ────────────────────────────────────────────────────────
+struct Profile is
+    pub ok: bool
+    pub name: string
+    pub base: Version
+    pub provides: [string]
+    pub description: string
+    pub err: string
+end
+
+pub fn is_valid_profile_name(name: string) -> bool is
+    if name == "" || name.len() > 64 || name.starts_with(".") is return false end
+    let mut i: int = 0
+    while i < name.len() is
+        let c: int = byte_at(name, i)
+        let ok: bool = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95 || c == 46
+        if !ok is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn profile_dirs() -> [string] is
+    let mut dirs: [string] = []
+    let p: string = osenv::get("HL_SYNTAX_PATH")
+    if p != "" is
+        for d in str::split(p, ":") is
+            if d != "" is dirs.push(d) end
+        end
+    end
+    let h: string = osenv::get("HOME")
+    if h != "" is dirs.push(h + "/.hackeros/hacker-lang/syntax/not-default") end
+    dirs.push("/usr/lib/HackerOS/Hacker-Lang/syntax/not-default")
+    return dirs
+end
+
+pub fn parse_profile(name: string, text: string, path: string) -> Profile is
+    let bad_dummy: int = 0
+    let mut base: Version = version_new(0, 0)
+    let mut have_base: bool = false
+    let mut provides: [string] = []
+    let mut desc: string = ""
+    let mut n: int = 0
+    for raw in str::split(text, "\n") is
+        n += 1
+        let sc: int = raw.index_of(";;")
+        let mut l0: string = raw
+        if sc >= 0 is l0 = str::slice(raw, 0, sc) end
+        let line: string = str::trim(l0)
+        if line == "" is continue end
+        let eq: int = line.index_of("=")
+        if eq < 0 is return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: path + ":" + to_string(n) + ": oczekiwano `klucz = wartość`" } end
+        let key: string = str::trim(str::slice(line, 0, eq))
+        let value: string = str::trim(str::slice(line, eq + 1, line.len()))
+        if key == "base" is
+            let v: Version = version_parse_hackeros(value)
+            if v.err != "" is return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: path + ":" + to_string(n) + ": base: " + v.err } end
+            let r: Resolved = resolve_version(v)
+            if r.err != "" is return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: path + ":" + to_string(n) + ": base: " + r.err } end
+            base = v
+            have_base = true
+        elsif key == "provides" is
+            provides = []
+            for s in str::split(value, ",") is
+                if str::trim(s) != "" is provides.push(str::trim(s)) end
+            end
+        elsif key == "description" is desc = value
+        else is
+            return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: path + ":" + to_string(n) + ": nieznany klucz `" + key + "` (dozwolone: base, provides, description)" }
+        end
+    end
+    if !have_base is return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: path + ": brak wymaganego klucza `base`" } end
+    return Profile { ok: true, name: name, base: base, provides: provides, description: desc, err: "" }
+end
+
+;; ok=false i err=="" => profil nie znaleziony
+pub fn find_profile(name: string) -> Profile is
+    let none: Profile = Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: "" }
+    if !is_valid_profile_name(name) is
+        return Profile { ok: false, name: name, base: version_new(0, 0), provides: [], description: "", err: "niepoprawna nazwa profilu `" + name + "` (dozwolone: litery, cyfry, `-`, `_`, `.`)" }
+    end
+    for d in profile_dirs() is
+        let path: string = d + "/" + name + ".syntax"
+        if fs::is_file(path) is return parse_profile(name, fs::read(path), path) end
+    end
+    return none
+end
+
+;; ── prepare ──────────────────────────────────────────────────────────────────
+struct Diag is
+    pub line: int
+    pub col: int
+    pub message: string
+end
+
+struct Prepared is
+    pub source: string
+    pub gen: int              ;; gen parsera (2147483647 = ROLLING)
+    pub syntax: string        ;; opis składni
+    pub takes: [string]       ;; pożyczone funkcje (nazwy kanoniczne)
+    pub raised: bool          ;; `take` podniosło gen 1 → 2
+    pub errors: [Diag]
+end
+
+fn directive_arg(t: string, kw: string) -> string is
+    ;; "using <...>" → zawartość między < >, "" gdy brak
+    if !t.starts_with(kw) is return "\x00" end
+    let rest: string = str::trim(str::slice(t, kw.len(), t.len()))
+    if rest.starts_with("<") && rest.ends_with(">") is return str::trim(str::slice(rest, 1, rest.len() - 1)) end
+    return "\x00"
+end
+
+fn strip_hackeros(s: string) -> string is
+    let t: string = str::trim(s)
+    if str::to_lower(str::slice(t, 0, 8)) == "hackeros" is return str::trim(str::slice(t, 8, t.len())) end
+    return t
+end
+
+pub fn prepare(source: string) -> Prepared is
+    let errors: [Diag] = []
+    let mut out: [string] = []
+    let mut gen: int = SYN_DEFAULT_GEN
+    let mut syntax: string = "domyślna (gen 2)"
+    let takes: [string] = []
+    let mut raised: bool = false
+    let mut have_using: bool = false
+    let mut n: int = 0
+    for line in str::split(source, "\n") is
+        n += 1
+        let t: string = str::trim(line)
+        let mut keep: string = line
+        let u: string = directive_arg(t, "using")
+        if u != "\x00" is
+            have_using = true
+            if str::to_lower(u) == "rolling" is
+                gen = 2147483647
+                syntax = "ROLLING"
+                keep = "using <ROLLING>"
+            elsif u.starts_with("gen") is
+                let ns: string = str::trim(str::slice(u, 3, u.len()))
+                if parser_ast::is_int_str(ns) is
+                    gen = parser_ast::str_to_int_safe(ns)
+                    syntax = "gen " + ns
+                end
+                keep = line
+            elsif str::to_lower(u).starts_with("hackeros") is
+                let v: Version = version_parse_hackeros(strip_hackeros(u))
+                if v.err != "" is errors.push(Diag { line: n, col: 1, message: v.err }) else is
+                    let r: Resolved = resolve_version(v)
+                    if r.err != "" is errors.push(Diag { line: n, col: 1, message: r.err })
+                    else is
+                        gen = r.gen
+                        syntax = "HackerOS " + version_display(r.effective)
+                        if r.clamped is syntax = syntax + " (przycięte z " + version_display(v) + ")" end
+                    end
+                end
+                keep = "using <gen " + to_string(gen) + ">"
+            elsif u.starts_with("not-default/") is
+                let pname: string = str::slice(u, 12, u.len())
+                let p: Profile = find_profile(pname)
+                if p.ok is
+                    gen = gen_for_version(p.base)
+                    syntax = "not-default/" + pname + " (base " + version_display(p.base) + ")"
+                    keep = "using <gen " + to_string(gen) + ">"
+                elsif p.err != "" is errors.push(Diag { line: n, col: 1, message: p.err })
+                else is errors.push(Diag { line: n, col: 1, message: "nie znaleziono profilu `" + pname + "` w: " + str::join(profile_dirs(), ", ") }) end
+            end
+        end
+        let tk: string = directive_arg(t, "take")
+        if tk != "\x00" is
+            ;; take <HackerOS V4.1/goroutines V5.1/arena>
+            for item in str::split_whitespace(strip_hackeros(tk)) is
+                let sl: int = item.index_of("/")
+                if sl < 0 is
+                    errors.push(Diag { line: n, col: 1, message: "`take` oczekuje formy Vx.y/funkcja, dostano `" + item + "`" })
+                else is
+                    let v: Version = version_parse_hackeros(str::slice(item, 0, sl))
+                    let fi: int = find_feature(str::slice(item, sl + 1, item.len()))
+                    if v.err != "" is errors.push(Diag { line: n, col: 1, message: v.err })
+                    elsif fi < 0 is errors.push(Diag { line: n, col: 1, message: "nieznana funkcja `" + str::slice(item, sl + 1, item.len()) + "`" })
+                    else is
+                        let f: [string] = features()[fi]
+                        takes.push(f[0])
+                        if parser_ast::str_to_int_safe(f[2]) == 2 && gen == 1 is
+                            gen = 2
+                            raised = true
+                        end
+                    end
+                end
+            end
+            keep = ""
+        end
+        out.push(keep)
+    end
+    if raised is
+        let mut i: int = 0
+        let mut done: bool = false
+        while i < out.len() && !done is
+            if str::trim(out[i]).starts_with("using <gen 1>") is
+                out[i] = "using <gen 2>"
+                done = true
+            end
+            i += 1
+        end
+        if !done is out[0] = "using <gen 2>" + "\n" + out[0] end
+    end
+    return Prepared { source: str::join(out, "\n"), gen: gen, syntax: syntax, takes: takes, raised: raised, errors: errors }
+end
+
+;; `take` podniosło gen → wolno użyć tylko pożyczonych funkcji gen 2; "" = ok
+pub fn check_gen2_usage(p: Prepared, used: [string]) -> string is
+    if !p.raised is return "" end
+    for u in used is
+        let fi: int = find_feature(u)
+        if fi >= 0 is
+            let f: [string] = features()[fi]
+            if parser_ast::str_to_int_safe(f[2]) == 2 && !p.takes.contains(f[0]) is
+                return "funkcja gen 2 `" + f[0] + "` nie została pożyczona — dodaj `take <HackerOS V5.0/" + f[0] + ">`"
+            end
+        end
+    end
+    return ""
+end
+
+pub fn first_error(p: Prepared) -> string is
+    if p.errors.len() == 0 is return "" end
+    return "linia " + to_string(p.errors[0].line) + ": " + p.errors[0].message
+end
