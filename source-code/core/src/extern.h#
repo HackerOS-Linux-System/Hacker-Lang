@@ -1,0 +1,110 @@
+using "2026"
+;; core_extern — `_> plik [runtime] def ... done` (port core/src/extern_runner.rs).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+mod parser_ast
+mod parser_gen
+mod core_env
+mod core_sys
+mod core_config
+mod core_hk
+
+struct ExtRes is
+    pub code: int
+    pub fatal: string
+end
+
+fn env_prefix(env: core_env::Env) -> string is
+    ;; zmienne `_env_KLUCZ` -> KLUCZ=wartość przed komendą
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < env.names.len() is
+        let k: string = env.names[i]
+        if k.starts_with("_env_") is
+            out = out + str::slice(k, 5, k.len()) + "=" + core_sys::sq(core_env::value_to_string(env.vals[i])) + " "
+        end
+        i += 1
+    end
+    return out
+end
+
+fn collect_args(env: core_env::Env) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while true is
+        let v: string = core_env::value_to_string(core_env::get_var(env, "_arg_" + to_string(i)))
+        if v == "" is break end
+        out = out + " " + core_sys::sq(v)
+        i += 1
+    end
+    return out
+end
+
+fn resolve_file(file: string, rt: parser_ast::ExternRuntime, env: core_env::Env) -> string is
+    let expanded: string = core_env::interpolate(env, file)
+    if expanded.starts_with("/") || expanded.contains("/") is return expanded end
+    if fs::exists(expanded) is return expanded end
+    let cfg: core_hk::Hk = core_config::load_config()
+    let in_libs: string = core_sys::path_join(core_config::effective_libs_dir(cfg), expanded)
+    if fs::exists(in_libs) is return in_libs end
+    if parser_gen::runtime_name(rt) == "elf" is
+        let p: string = core_sys::which(expanded)
+        if p != "" is return p end
+    end
+    if parser_gen::runtime_name(rt) == "so" is
+        for d in ["/usr/lib", "/usr/local/lib", "/lib"] is
+            if fs::exists(d + "/" + expanded) is return d + "/" + expanded end
+        end
+    end
+    return expanded
+end
+
+pub fn run_extern(file: string, rt: parser_ast::ExternRuntime, env: core_env::Env) -> ExtRes is
+    let args: string = collect_args(env)
+    let pre: string = env_prefix(env)
+    let path: string = resolve_file(file, rt, env)
+    let cfg: core_hk::Hk = core_config::load_config()
+    let name: string = parser_gen::runtime_name(rt)
+    let mut cmd: string = ""
+    if name == "shell" is
+        if path != "" && !fs::exists(path) is
+            if path.contains("/") is return ExtRes { code: 1, fatal: "[extern shell] Skrypt nie istnieje: '" + path + "'" } end
+            cmd = pre + path + args
+        else is
+            cmd = pre + core_config::shell_cmd(cfg) + " " + core_sys::sq(path) + args
+        end
+    elsif name == "python" is
+        let py: string = core_config::python_cmd(cfg)
+        if !core_sys::is_installed(py) is
+            return ExtRes { code: 1, fatal: "[extern python] '" + py + "' nie znaleziony.\nZainstaluj: sudo apt install python3\nLub ustaw w config.hk: [extern] python = /path/to/python3" }
+        end
+        cmd = pre + py + " " + core_sys::sq(path) + args
+    elsif name == "java" is
+        let jv: string = core_config::java_cmd(cfg)
+        if !core_sys::is_installed(jv) is
+            return ExtRes { code: 1, fatal: "[extern java] '" + jv + "' nie znaleziony.\nZainstaluj: sudo apt install default-jre\nLub ustaw w config.hk: [extern] java = /path/to/java" }
+        end
+        if path.ends_with(".jar") is cmd = pre + jv + " -jar " + core_sys::sq(path) + args
+        elsif path.ends_with(".class") is cmd = pre + jv + " " + core_sys::sq(str::slice(path, 0, path.len() - 6)) + args
+        else is cmd = pre + jv + " " + core_sys::sq(path) + args end
+    elsif name == "elf" is
+        if path == "" is return ExtRes { code: 1, fatal: "[extern elf] Brak nazwy binarki" } end
+        if !path.contains("/") && core_sys::which(path) == "" is
+            return ExtRes { code: 1, fatal: "[extern elf] Binarka '" + path + "' nie znaleziona w PATH.\nSprawdź ścieżkę lub dodaj do PATH." }
+        end
+        cmd = pre + core_sys::sq(path) + args
+    else is
+        ;; .so: dlopen + dlsym("hl_extern_call") wykonuje mały most ctypes (H# nie woła wskaźników z dlsym)
+        if path == "" is return ExtRes { code: 1, fatal: "[extern so] Brak nazwy biblioteki .so" } end
+        if !fs::exists(path) is
+            return ExtRes { code: 1, fatal: "[extern so] Biblioteka .so nie znaleziona: '" + path + "'\nSprawdź ścieżkę lub zainstaluj przez bit." }
+        end
+        if !core_sys::is_installed("python3") is
+            return ExtRes { code: 1, fatal: "[extern so] wywołanie hl_extern_call wymaga python3 (most ctypes)" }
+        end
+        let script: string = "import ctypes,sys; l=ctypes.CDLL(sys.argv[1]); f=l.hl_extern_call; f.restype=ctypes.c_int; a=[x.encode() for x in sys.argv[2:]]; arr=(ctypes.c_char_p*(len(a)+1))(*a, None); sys.exit(f(len(a), arr))"
+        cmd = pre + "python3 -c " + core_sys::sq(script) + " " + core_sys::sq(path) + args
+    end
+    let code: int = core_sys::run_tty(cmd)
+    return ExtRes { code: code, fatal: "" }
+end
