@@ -1,0 +1,193 @@
+using "2026"
+;; jit_runtime — stan maszyny wirtualnej bytecode'u (port jit/src/runtime.rs).
+;; Zamiast NaN-boxingu używamy małej struktury RVal {rodzaj, liczba, napis} — H# nie daje
+;; dostępu do bitów f64, a koszt jest niewielki względem uruchamiania procesów.
+use "std -> strings" from "str"
+use "std -> map" from "map"
+use "std -> env" from "osenv"
+use "std -> conv" from "conv"
+mod parser_ast
+mod core_env
+
+pub let K_NIL: int = 0
+pub let K_BOOL: int = 1
+pub let K_NUM: int = 2
+pub let K_STR: int = 3
+
+struct RVal is
+    pub k: int
+    pub n: f64
+    pub s: string
+end
+
+pub fn v_nil() -> RVal is return RVal { k: 0, n: 0.0, s: "" } end
+pub fn v_bool(b: bool) -> RVal is
+    if b is return RVal { k: 1, n: 1.0, s: "" } end
+    return RVal { k: 1, n: 0.0, s: "" }
+end
+pub fn v_num(n: f64) -> RVal is return RVal { k: 2, n: n, s: "" } end
+pub fn v_str(s: string) -> RVal is return RVal { k: 3, n: 0.0, s: s } end
+
+pub fn as_f64(v: RVal) -> f64 is
+    if v.k == 2 || v.k == 1 is return v.n end
+    if v.k == 3 && parser_ast::is_float_str(v.s) is return conv::str_to_float(v.s) end
+    return 0.0
+end
+
+pub fn is_truthy(v: RVal) -> bool is
+    if v.k == 0 is return false end
+    if v.k == 1 || v.k == 2 is return v.n != 0.0 end
+    return v.s != "" && v.s != "false" && v.s != "0"
+end
+
+pub fn to_str(v: RVal) -> string is
+    if v.k == 0 is return "" end
+    if v.k == 1 is
+        if v.n != 0.0 is return "true" end
+        return "false"
+    end
+    if v.k == 2 is return core_env::num_to_string(v.n) end
+    return v.s
+end
+
+pub fn eq_val(a: RVal, b: RVal) -> bool is
+    if a.k == 2 && b.k == 2 is return a.n == b.n end
+    return to_str(a) == to_str(b)
+end
+
+struct IterState is
+    pub words: [string]
+    pub pos: int
+end
+
+struct State is
+    pub regs: [RVal]
+    pub var_idx: map::Map<string, int>
+    pub var_names: [string]
+    pub vals: [RVal]
+    pub iter_regs: [int]
+    pub iters: [IterState]
+    pub last_exit: int
+    pub call_depth: int
+    pub output: string
+end
+
+pub let MAX_CALL_DEPTH: int = 512
+
+pub fn state_new(nregs: int) -> State is
+    let mut regs: [RVal] = []
+    let mut n: int = nregs
+    if n < 64 is n = 64 end
+    let mut i: int = 0
+    while i < n is
+        regs.push(v_nil())
+        i += 1
+    end
+    return State { regs: regs, var_idx: map::Map::new(), var_names: [], vals: [], iter_regs: [], iters: [], last_exit: 0, call_depth: 0, output: "" }
+end
+
+pub fn get_reg(s: State, r: int) -> RVal is
+    if r >= 0 && r < s.regs.len() is return s.regs[r] end
+    return v_nil()
+end
+
+pub fn set_reg(s: State, r: int, v: RVal) is
+    while r >= s.regs.len() is s.regs.push(v_nil()) end
+    s.regs[r] = v
+end
+
+;; zmienna z fallbackiem na środowisko procesu (jak w runtime.rs)
+pub fn get_var(s: State, name: string) -> RVal is
+    if s.var_idx.has(name) is return s.vals[s.var_idx.get(name).unwrap_or(0)] end
+    let e: string = osenv::get(name)
+    if e != "" is return v_str(e) end
+    return v_nil()
+end
+
+pub fn has_var(s: State, name: string) -> bool is
+    return s.var_idx.has(name)
+end
+
+pub fn set_var(s: State, name: string, v: RVal) is
+    if s.var_idx.has(name) is
+        s.vals[s.var_idx.get(name).unwrap_or(0)] = v
+    else is
+        s.var_idx.put(name, s.var_names.len())
+        s.var_names.push(name)
+        s.vals.push(v)
+    end
+end
+
+pub fn export_var(s: State, name: string, v: RVal) is
+    osenv::set(name, to_str(v))
+    set_var(s, name, v)
+end
+
+pub fn iter_start(s: State, reg: int, words: [string]) is
+    let mut i: int = 0
+    while i < s.iter_regs.len() is
+        if s.iter_regs[i] == reg is
+            s.iters[i] = IterState { words: words, pos: 0 }
+            return
+        end
+        i += 1
+    end
+    s.iter_regs.push(reg)
+    s.iters.push(IterState { words: words, pos: 0 })
+end
+
+;; zwraca "" przy końcu iteracji; ok=false => brak
+pub fn iter_next(s: State, reg: int) -> [string] is
+    let mut i: int = 0
+    while i < s.iter_regs.len() is
+        if s.iter_regs[i] == reg is
+            let it: IterState = s.iters[i]
+            if it.pos >= it.words.len() is return [] end
+            let w: string = it.words[it.pos]
+            it.pos += 1
+            return [w]
+        end
+        i += 1
+    end
+    return []
+end
+
+pub fn iter_end(s: State, reg: int) is
+    let mut i: int = 0
+    while i < s.iter_regs.len() is
+        if s.iter_regs[i] == reg is
+            s.iters[i] = IterState { words: [], pos: 0 }
+            return
+        end
+        i += 1
+    end
+end
+
+;; synchronizacja VM <-> core_env (dla import/extern/quick, które korzystają z executora)
+pub fn to_env(s: State) -> core_env::Env is
+    let e: core_env::Env = core_env::env_new()
+    let mut i: int = 0
+    while i < s.var_names.len() is
+        let v: RVal = s.vals[i]
+        if v.k == 2 is core_env::set_var(e, s.var_names[i], core_env::Value::VNum(v.n))
+        elsif v.k == 1 is core_env::set_var(e, s.var_names[i], core_env::Value::VBool(v.n != 0.0))
+        elsif v.k == 3 is core_env::set_var(e, s.var_names[i], core_env::Value::VStr(v.s)) end
+        i += 1
+    end
+    e.last_exit = s.last_exit
+    return e
+end
+
+pub fn from_env(s: State, e: core_env::Env) is
+    let mut i: int = 0
+    while i < e.names.len() is
+        match e.vals[i] is
+            core_env::Value::VNum(n) => set_var(s, e.names[i], v_num(n))
+            core_env::Value::VBool(b) => set_var(s, e.names[i], v_bool(b))
+            core_env::Value::VStr(x) => set_var(s, e.names[i], v_str(x))
+            _ => i += 0
+        end
+        i += 1
+    end
+    s.last_exit = e.last_exit
+end
