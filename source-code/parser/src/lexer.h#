@@ -1,0 +1,853 @@
+using "2026"
+;; parser_lexer — leksyka Hacker Lang (port source-code/parser/src/lexer.rs).
+;; Lekser operuje na bajtach UTF-8 (litery spoza ASCII traktowane jak litery),
+;; a stan (pozycja) jest zwykłą zmienną lokalną — bez struktury z `&mut self`.
+
+use "std -> strings" from "str"
+mod parser_ast
+
+enum TokKind is
+    TPrint
+    TQuickCall
+    TQuickPipeToVar
+    TArenaFuncDef
+    TCmdIsolatedSudo
+    TCmdWithVarsSudo
+    TCmdWithVarsIsolated
+    TCmdSudo
+    TCmdIsolated
+    TCmdWithVars
+    TCmd
+    TBuiltinCmd
+    THshCmd
+    TBackground
+    TCmdPipeToVar
+    THackerOsApi
+    TVarDecl
+    TVarRef
+    TExportSingle
+    TExportListStart
+    TExportListItem
+    TExportListEnd
+    TDependency
+    TImport
+    TFileImport
+    TDirImport
+    TFuncDef
+    TFuncCall
+    TIfOk
+    TIfErr
+    TWhileStart
+    TSwitchStart
+    TSwitchArm
+    TForIn
+    TArithmetic
+    TDone
+    TUsing
+    TGoroutineStart
+    TChannelDecl
+    TChannelOp
+    TExternStart
+    TRepeatN
+    TCommentLine
+    TCommentDoc
+    TCommentBlock
+    TIdent
+    TStringLit
+    TBool
+    TNumber
+    TNewline
+    TEof
+end
+
+;; Token: a/b/c — pola tekstowe zależne od rodzaju, `has` — czy opcjonalne pole b istnieje,
+;; `num` — liczba (RepeatN) lub wartość bool (Bool: 1/0).
+struct Token is
+    pub kind: TokKind
+    pub a: string
+    pub b: string
+    pub c: string
+    pub has: bool
+    pub num: int
+end
+
+struct LexResult is
+    pub toks: [Token]
+    pub err: string
+    pub line: int
+    pub col: int
+end
+
+struct Rd is
+    pub s: string
+    pub p: int
+end
+
+fn tk(kind: TokKind, a: string) -> Token is
+    return Token { kind: kind, a: a, b: "", c: "", has: false, num: 0 }
+end
+
+fn tk2(kind: TokKind, a: string, b: string) -> Token is
+    return Token { kind: kind, a: a, b: b, c: "", has: false, num: 0 }
+end
+
+fn tk3(kind: TokKind, a: string, b: string, c: string) -> Token is
+    return Token { kind: kind, a: a, b: b, c: c, has: false, num: 0 }
+end
+
+fn is_alpha(c: int) -> bool is
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
+end
+
+fn is_digit(c: int) -> bool is
+    return c >= 48 && c <= 57
+end
+
+fn is_alnum(c: int) -> bool is
+    return is_alpha(c) || is_digit(c)
+end
+
+fn at(src: string, p: int) -> int is
+    if p >= src.len() || p < 0 is return -1 end
+    return byte_at(src, p)
+end
+
+;; czy od `p` zaczyna się dokładnie `seq`
+fn seq(src: string, p: int, s: string) -> bool is
+    if p + s.len() > src.len() is return false end
+    return str::slice(src, p, p + s.len()) == s
+end
+
+fn skip_ws(src: string, p: int) -> int is
+    let mut q: int = p
+    while q < src.len() && (byte_at(src, q) == 32 || byte_at(src, q) == 9) is q += 1 end
+    return q
+end
+
+fn eol(src: string, p: int) -> int is
+    let mut q: int = p
+    while q < src.len() && byte_at(src, q) != 10 is q += 1 end
+    return q
+end
+
+;; reszta linii (bez trailing whitespace); pozycja ustawiona NA '\n'
+fn read_line(src: string, p: int) -> Rd is
+    let e: int = eol(src, p)
+    return Rd { s: str::trim_end(str::slice(src, p, e)), p: e }
+end
+
+fn read_ident(src: string, p: int) -> Rd is
+    let mut q: int = p
+    while q < src.len() && (is_alnum(byte_at(src, q)) || byte_at(src, q) == 95) is q += 1 end
+    return Rd { s: str::slice(src, p, q), p: q }
+end
+
+;; identyfikator z '-' ; końcowe '-' są zjadane, ale nie należą do nazwy
+fn read_ident_full(src: string, p: int) -> Rd is
+    let mut q: int = p
+    while q < src.len() && (is_alnum(byte_at(src, q)) || byte_at(src, q) == 95 || byte_at(src, q) == 45) is q += 1 end
+    let mut s: string = str::slice(src, p, q)
+    while s.ends_with("-") is s = str::slice(s, 0, s.len() - 1) end
+    return Rd { s: s, p: q }
+end
+
+fn read_number_text(src: string, p: int) -> Rd is
+    let mut q: int = p
+    while q < src.len() && (is_digit(byte_at(src, q)) || byte_at(src, q) == 46) is q += 1 end
+    return Rd { s: str::slice(src, p, q), p: q }
+end
+
+;; litera/cyfra-run (słowo kluczowe) bez przesuwania pozycji
+fn peek_word(src: string, p: int) -> string is
+    let mut q: int = p
+    while q < src.len() && is_alpha(byte_at(src, q)) is q += 1 end
+    return str::slice(src, p, q)
+end
+
+fn has_unclosed_dquote(s: string) -> bool is
+    let mut open: bool = false
+    let mut i: int = 0
+    while i < s.len() is
+        if byte_at(s, i) == 34 is
+            let mut bs: int = 0
+            let mut j: int = i
+            while j > 0 && byte_at(s, j - 1) == 92 is
+                bs += 1
+                j -= 1
+            end
+            if bs % 2 == 0 is open = !open end
+        end
+        i += 1
+    end
+    return open
+end
+
+;; komenda: reszta linii; jeśli w linii jest niezamknięty `"`, czyta kolejne linie
+fn read_cmd(src: string, p0: int) -> Rd is
+    let p: int = skip_ws(src, p0)
+    let first: Rd = read_line(src, p)
+    let mut result: string = first.s
+    let mut q: int = first.p
+    while has_unclosed_dquote(result) is
+        if at(src, q) != 10 is break end
+        q += 1
+        result = result + "\n"
+        let e: int = eol(src, q)
+        result = result + str::slice(src, q, e)
+        q = e
+    end
+    return Rd { s: result, p: q }
+end
+
+;; "args |> @var" (QuickCall); zwraca [args, var] albo []
+fn split_quick_pipe(line: string) -> [string] is
+    let mut in_s: bool = false
+    let mut in_d: bool = false
+    let mut i: int = 0
+    while i + 1 < line.len() is
+        let c: int = byte_at(line, i)
+        if c == 39 && !in_d is in_s = !in_s
+        elsif c == 34 && !in_s is in_d = !in_d
+        elsif c == 124 && !in_s && !in_d && byte_at(line, i + 1) == 62 is
+            let args_part: string = str::trim(str::slice(line, 0, i))
+            let rest: string = str::trim(str::slice(line, i + 2, line.len()))
+            let mut var_name: string = ""
+            if rest.starts_with("@") is
+                let mut j: int = 1
+                while j < rest.len() && (is_alnum(byte_at(rest, j)) || byte_at(rest, j) == 95) is j += 1 end
+                var_name = str::slice(rest, 1, j)
+            end
+            if var_name == "" is return [] end
+            return [args_part, var_name]
+        end
+        i += 1
+    end
+    return []
+end
+
+;; "cmd |> @var" ; zwraca [cmd, var] albo []
+fn split_pipe_to_var(line: string) -> [string] is
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    let mut i: int = 0
+    while i + 1 < line.len() is
+        let c: int = byte_at(line, i)
+        if c == 39 && !in_dq is in_sq = !in_sq
+        elsif c == 34 && !in_sq is in_dq = !in_dq
+        elsif c == 124 && !in_sq && !in_dq && byte_at(line, i + 1) == 62 is
+            let cmd: string = str::trim(str::slice(line, 0, i))
+            let mut v: string = str::trim(str::slice(line, i + 2, line.len()))
+            while v.starts_with("@") is v = str::slice(v, 1, v.len()) end
+            if v != "" && cmd != "" is return [cmd, v] end
+        end
+        i += 1
+    end
+    return []
+end
+
+;; czyta `<rozmiar>` jeśli jest; zwraca Rd{s:rozmiar, p:nowa_pozycja}, p == -1 gdy brak
+fn try_read_arena_size(src: string, p0: int) -> Rd is
+    let p: int = skip_ws(src, p0)
+    if at(src, p) != 60 is return Rd { s: "", p: -1 } end
+    let mut q: int = p + 1
+    let mut size: string = ""
+    while true is
+        let c: int = at(src, q)
+        if c == 62 is
+            q += 1
+            break
+        end
+        if c == 10 || c == -1 is return Rd { s: "", p: -1 } end
+        size = size + str_from_byte(c)
+        q += 1
+    end
+    return Rd { s: str::trim(size), p: q }
+end
+
+fn rfind_byte(s: string, b: int) -> int is
+    let mut i: int = s.len() - 1
+    while i >= 0 is
+        if byte_at(s, i) == b is return i end
+        i -= 1
+    end
+    return -1
+end
+
+fn line_col(src: string, p: int) -> [int] is
+    let mut line: int = 1
+    let mut col: int = 1
+    let mut i: int = 0
+    while i < p && i < src.len() is
+        if byte_at(src, i) == 10 is
+            line += 1
+            col = 1
+        else is
+            let c: int = byte_at(src, i)
+            if c < 128 || c >= 192 is col += 1 end
+        end
+        i += 1
+    end
+    return [line, col]
+end
+
+fn lex_fail(src: string, toks: [Token], msg: string, p: int) -> LexResult is
+    let lc: [int] = line_col(src, p)
+    return LexResult { toks: toks, err: msg, line: lc[0], col: lc[1] }
+end
+
+;; z "\n", "\t", "\"", "\\" ; reszta zostaje z backslashem. Zwraca p = pozycja za zamykającym "
+fn read_string_lit(src: string, p0: int) -> Rd is
+    let mut q: int = p0 + 1
+    let mut s: string = ""
+    while true is
+        let c: int = at(src, q)
+        if c == -1 is return Rd { s: "", p: -1 } end
+        q += 1
+        if c == 34 is break end
+        if c == 92 is
+            let d: int = at(src, q)
+            if d == -1 is return Rd { s: "", p: -1 } end
+            q += 1
+            if d == 110 is s = s + "\n"
+            elsif d == 116 is s = s + "\t"
+            elsif d == 34 is s = s + "\""
+            elsif d == 92 is s = s + "\\"
+            else is s = s + "\\" + str_from_byte(d) end
+        else is
+            s = s + str_from_byte(c)
+        end
+    end
+    return Rd { s: s, p: q }
+end
+
+fn mode_name_of(kind: TokKind) -> string is
+    match kind is
+        TokKind::TCmdWithVarsSudo => return "WithVarsSudo"
+        TokKind::TCmdSudo => return "Sudo"
+        TokKind::TCmdWithVarsIsolated => return "WithVarsIsolated"
+        TokKind::TCmdWithVars => return "WithVars"
+        TokKind::TBuiltinCmd => return "Builtin"
+        _ => return "Plain"
+    end
+    return "Plain"
+end
+
+;; wspólne dla ^>> ^> ->> >> > : komenda albo `cmd |> @var`
+fn cmd_token(src: string, p: int, plain: TokKind, mode: string, toks: [Token]) -> Rd is
+    let r: Rd = read_cmd(src, p)
+    let sp: [string] = split_pipe_to_var(r.s)
+    if sp.len() == 2 is
+        toks.push(tk3(TokKind::TCmdPipeToVar, sp[0], mode, sp[1]))
+    else is
+        toks.push(tk(plain, r.s))
+    end
+    return r
+end
+
+pub fn tokenize(src: string) -> LexResult is
+    let mut toks: [Token] = []
+    let n: int = src.len()
+    let mut pos: int = 0
+    let mut in_list: bool = false
+    while pos < n is
+        let ch: int = byte_at(src, pos)
+        let c1: int = at(src, pos + 1)
+
+        ;; ── tryb listy eksportu ───────────────────────────────────────────
+        if in_list is
+            if ch == 10 is
+                toks.push(tk(TokKind::TNewline, ""))
+                pos += 1
+            elsif ch == 32 || ch == 9 || ch == 13 is
+                pos += 1
+            elsif ch == 124 && c1 != 62 && c1 != 124 is
+                pos = skip_ws(src, pos + 1)
+                let r: Rd = read_line(src, pos)
+                toks.push(tk(TokKind::TExportListItem, r.s))
+                pos = r.p
+            elsif ch == 93 is
+                in_list = false
+                toks.push(tk(TokKind::TExportListEnd, ""))
+                let r: Rd = read_line(src, pos + 1)
+                pos = r.p
+            elsif ch == 59 && c1 == 59 is
+                let r: Rd = read_line(src, pos + 2)
+                toks.push(tk(TokKind::TCommentLine, r.s))
+                pos = r.p
+            else is
+                return lex_fail(src, toks, "Nieoczekiwany znak '" + str_from_byte(ch) + "'", pos)
+            end
+            continue
+        end
+
+        if ch == 10 is
+            toks.push(tk(TokKind::TNewline, ""))
+            pos += 1
+        elsif ch == 32 || ch == 9 || ch == 13 is
+            pos += 1
+        elsif ch == 126 && c1 == 62 is
+            ;; ~> print
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            toks.push(tk(TokKind::TPrint, r.s))
+            pos = r.p
+        elsif ch == 36 && c1 == 40 is
+            ;; $( arytmetyka )
+            let mut q: int = pos + 2
+            let mut expr: string = ""
+            let mut depth: int = 1
+            while q < n is
+                let d: int = byte_at(src, q)
+                if d == 40 is
+                    depth += 1
+                    expr = expr + "("
+                    q += 1
+                elsif d == 41 is
+                    depth -= 1
+                    q += 1
+                    if depth == 0 is break end
+                    expr = expr + ")"
+                else is
+                    expr = expr + str_from_byte(d)
+                    q += 1
+                end
+            end
+            q = skip_ws(src, q)
+            let mut assign: string = ""
+            let mut has: bool = false
+            if seq(src, q, "->") is
+                q = skip_ws(src, q + 2)
+                if at(src, q) == 64 is q += 1 end
+                let v: Rd = read_ident_full(src, q)
+                q = v.p
+                if v.s != "" is
+                    assign = v.s
+                    has = true
+                end
+            end
+            toks.push(Token { kind: TokKind::TArithmetic, a: str::trim(expr), b: assign, c: "", has: has, num: 0 })
+            pos = q
+        elsif ch == 124 && c1 == 124 is
+            ;; || HackerOS API
+            let mut q: int = skip_ws(src, pos + 2)
+            let e: int = eol(src, q)
+            let rest: string = str::slice(src, q, e)
+            let nlen: int = parser_ast::tool_longest_prefix(rest)
+            let mut tool: string = ""
+            if nlen >= 0 is
+                tool = str::slice(src, q, q + nlen)
+                q += nlen
+            else is
+                while q < n && (is_alnum(byte_at(src, q)) || byte_at(src, q) == 45 || byte_at(src, q) == 35) is
+                    tool = tool + str_from_byte(byte_at(src, q))
+                    q += 1
+                end
+            end
+            q = skip_ws(src, q)
+            let r: Rd = read_line(src, q)
+            toks.push(tk2(TokKind::THackerOsApi, tool, r.s))
+            pos = r.p
+        elsif ch == 124 && c1 != 62 && c1 != 124 is
+            ;; | wzorzec switch
+            let r: Rd = read_line(src, skip_ws(src, pos + 1))
+            let p: int = r.s.index_of("->")
+            let mut pattern: string = str::trim(r.s)
+            if p >= 0 is pattern = str::trim(str::slice(r.s, 0, p)) end
+            toks.push(tk(TokKind::TSwitchArm, pattern))
+            pos = r.p
+        elsif ch == 58 && seq(src, pos, "::**") is
+            let v: Rd = read_ident_full(src, skip_ws(src, pos + 3))
+            toks.push(tk(TokKind::TChannelDecl, v.s))
+            let r: Rd = read_line(src, v.p)
+            pos = r.p
+        elsif ch == 58 && seq(src, pos, "::*") is
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            let rest: string = str::trim(r.s)
+            let mut name: string = ""
+            let mut has: bool = false
+            if rest.ends_with("def") is
+                let nm: string = str::trim(str::slice(rest, 0, rest.len() - 3))
+                if nm != "" is
+                    name = nm
+                    has = true
+                end
+            elsif rest != "" is
+                name = rest
+                has = true
+            end
+            toks.push(Token { kind: TokKind::TGoroutineStart, a: name, b: "", c: "", has: has, num: 0 })
+            pos = r.p
+        elsif ch == 58 && c1 == 58 is
+            ;; :: quick call / arena def
+            let nm: Rd = read_ident_full(src, skip_ws(src, pos + 2))
+            let name: string = nm.s
+            let after: int = skip_ws(src, nm.p)
+            let ar: Rd = try_read_arena_size(src, after)
+            let mut q: int = after
+            if ar.p >= 0 is q = ar.p end
+            q = skip_ws(src, q)
+            if peek_word(src, q) == "def" is
+                let k: Rd = read_ident(src, q)
+                let r: Rd = read_line(src, k.p)
+                toks.push(tk2(TokKind::TArenaFuncDef, name, ar.s))
+                pos = r.p
+            else is
+                let start: int = skip_ws(src, after)
+                let r: Rd = read_line(src, start)
+                let sp: [string] = split_quick_pipe(r.s)
+                if sp.len() == 2 is
+                    toks.push(tk3(TokKind::TQuickPipeToVar, name, sp[0], sp[1]))
+                else is
+                    toks.push(tk2(TokKind::TQuickCall, name, r.s))
+                end
+                pos = r.p
+            end
+        elsif ch == 58 is
+            ;; : nazwa def
+            let nm: Rd = read_ident_full(src, skip_ws(src, pos + 1))
+            let kw: Rd = read_ident(src, skip_ws(src, nm.p))
+            if kw.s == "def" is
+                toks.push(tk(TokKind::TFuncDef, nm.s))
+                let r: Rd = read_line(src, kw.p)
+                pos = r.p
+            else is
+                toks.push(tk(TokKind::TIdent, ":" + nm.s + " " + kw.s))
+                pos = kw.p
+            end
+        elsif ch == 59 && c1 == 59 is
+            let r: Rd = read_line(src, pos + 2)
+            toks.push(tk(TokKind::TCommentLine, r.s))
+            pos = r.p
+        elsif ch == 47 && seq(src, pos, "///") is
+            let r: Rd = read_line(src, pos + 3)
+            toks.push(tk(TokKind::TCommentDoc, r.s))
+            pos = r.p
+        elsif ch == 47 && c1 == 47 is
+            ;; // zależność:  // curl   |   // ninja [ninja-build]
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            let raw: string = str::trim(r.s)
+            let lb: int = raw.index_of("[")
+            let rb: int = rfind_byte(raw, 93)
+            let mut bin: string = raw
+            let mut pkg: string = ""
+            let mut has: bool = false
+            if lb >= 0 && rb > lb is
+                bin = str::trim(str::slice(raw, 0, lb))
+                pkg = str::trim(str::slice(raw, lb + 1, rb))
+                has = pkg != ""
+            end
+            toks.push(Token { kind: TokKind::TDependency, a: bin, b: pkg, c: "", has: has, num: 0 })
+            pos = r.p
+        elsif ch == 60 && c1 == 42 is
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            toks.push(tk(TokKind::TDirImport, str::trim(r.s)))
+            pos = r.p
+        elsif ch == 60 && c1 == 60 is
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            let p: int = r.s.index_of("|")
+            if p >= 0 is
+                let path: string = str::trim(str::slice(r.s, 0, p))
+                let detail: string = str::trim(str::slice(r.s, p + 1, r.s.len()))
+                toks.push(Token { kind: TokKind::TFileImport, a: path, b: detail, c: "", has: detail != "", num: 0 })
+            else is
+                toks.push(tk(TokKind::TFileImport, str::trim(r.s)))
+            end
+            pos = r.p
+        elsif ch == 45 && c1 == 45 is
+            ;; -- nazwa  (wywołanie funkcji)
+            let v: Rd = read_ident_full(src, skip_ws(src, pos + 2))
+            toks.push(tk(TokKind::TFuncCall, v.s))
+            let r: Rd = read_line(src, v.p)
+            pos = r.p
+        elsif ch == 61 && c1 == 62 is
+            ;; => nazwa = wartość   |   => nazwa [ ... ]
+            let nm: Rd = read_ident_full(src, skip_ws(src, pos + 2))
+            let q: int = skip_ws(src, nm.p)
+            let d: int = at(src, q)
+            if d == 61 is
+                let r: Rd = read_line(src, skip_ws(src, q + 1))
+                toks.push(tk2(TokKind::TExportSingle, nm.s, r.s))
+                pos = r.p
+            elsif d == 91 is
+                let r: Rd = read_line(src, q + 1)
+                in_list = true
+                toks.push(tk(TokKind::TExportListStart, nm.s))
+                pos = r.p
+            else is
+                toks.push(tk2(TokKind::TExportSingle, nm.s, ""))
+                pos = q
+            end
+        elsif ch == 94 && seq(src, pos, "^->") is
+            let r: Rd = read_cmd(src, pos + 3)
+            toks.push(tk(TokKind::TCmdIsolatedSudo, r.s))
+            pos = r.p
+        elsif ch == 94 && seq(src, pos, "^>>") is
+            let r: Rd = cmd_token(src, pos + 3, TokKind::TCmdWithVarsSudo, "WithVarsSudo", toks)
+            pos = r.p
+        elsif ch == 94 && c1 == 62 is
+            let r: Rd = cmd_token(src, pos + 2, TokKind::TCmdSudo, "Sudo", toks)
+            pos = r.p
+        elsif ch == 94 is
+            pos += 1
+        elsif ch == 45 && seq(src, pos, "->>") is
+            let r: Rd = cmd_token(src, pos + 3, TokKind::TCmdWithVarsIsolated, "WithVarsIsolated", toks)
+            pos = r.p
+        elsif ch == 45 && c1 == 62 is
+            let r: Rd = read_cmd(src, pos + 2)
+            toks.push(tk(TokKind::TCmdIsolated, r.s))
+            pos = r.p
+        elsif ch == 47 && c1 == 62 is
+            let r: Rd = cmd_token(src, pos + 2, TokKind::TBuiltinCmd, "Builtin", toks)
+            pos = r.p
+        elsif ch == 62 && c1 == 62 is
+            let r: Rd = cmd_token(src, pos + 2, TokKind::TCmdWithVars, "WithVars", toks)
+            pos = r.p
+        elsif ch == 62 is
+            let r: Rd = cmd_token(src, pos + 1, TokKind::TCmd, "Plain", toks)
+            pos = r.p
+        elsif ch == 38 is
+            let r: Rd = read_line(src, skip_ws(src, pos + 1))
+            toks.push(tk(TokKind::TBackground, r.s))
+            pos = r.p
+        elsif ch == 95 && c1 == 62 is
+            ;; _> plik [runtime] def
+            let mut q: int = skip_ws(src, pos + 2)
+            let mut file: string = ""
+            while q < n && byte_at(src, q) != 32 && byte_at(src, q) != 9 && byte_at(src, q) != 91 && byte_at(src, q) != 10 is
+                file = file + str_from_byte(byte_at(src, q))
+                q += 1
+            end
+            q = skip_ws(src, q)
+            let mut runtime: string = ""
+            if at(src, q) == 91 is
+                q += 1
+                while q < n is
+                    let d: int = byte_at(src, q)
+                    if d == 93 is
+                        q += 1
+                        break
+                    end
+                    if d == 10 is break end
+                    runtime = runtime + str_from_byte(d)
+                    q += 1
+                end
+                runtime = str::trim(runtime)
+            else is
+                let dot: int = rfind_byte(file, 46)
+                let mut ext: string = str::to_lower(file)
+                if dot >= 0 is ext = str::to_lower(str::slice(file, dot + 1, file.len())) end
+                if ext == "sh" || ext == "bash" is runtime = "shell"
+                elsif ext == "py" is runtime = "python"
+                elsif ext == "jar" is runtime = "java"
+                elsif ext == "so" is runtime = "so"
+                else is runtime = "elf" end
+            end
+            q = skip_ws(src, q)
+            let kw: Rd = read_ident(src, q)
+            q = kw.p
+            if kw.s == "def" is
+                let r: Rd = read_line(src, q)
+                q = r.p
+            end
+            toks.push(tk2(TokKind::TExternStart, file, runtime))
+            pos = q
+        elsif ch == 42 && seq(src, pos, "*--") is
+            let v: Rd = read_ident_full(src, skip_ws(src, pos + 3))
+            toks.push(tk(TokKind::TChannelOp, v.s))
+            let r: Rd = read_line(src, v.p)
+            pos = r.p
+        elsif ch == 42 && c1 == 62 is
+            let r: Rd = read_line(src, skip_ws(src, pos + 2))
+            toks.push(tk(TokKind::THshCmd, r.s))
+            pos = r.p
+        elsif ch == 95 is
+            ;; _N (RepeatN) | _nazwa (zmienna)
+            let mut q: int = pos + 1
+            let mut num: string = ""
+            while q < n && is_digit(byte_at(src, q)) is
+                num = num + str_from_byte(byte_at(src, q))
+                q += 1
+            end
+            if num != "" is
+                let nx: int = at(src, q)
+                let next_alnum: bool = nx != -1 && (is_alnum(nx) || nx == 95)
+                if !next_alnum is
+                    toks.push(Token { kind: TokKind::TRepeatN, a: "", b: "", c: "", has: false, num: parser_ast::str_to_int_safe(num) })
+                    pos = q
+                    continue
+                end
+                let rest: Rd = read_ident_full(src, q)
+                toks.push(tk(TokKind::TVarRef, "_" + num + rest.s))
+                pos = rest.p
+            else is
+                let rest: Rd = read_ident_full(src, q)
+                if rest.s == "" is
+                    toks.push(tk(TokKind::TCommentLine, ""))
+                else is
+                    toks.push(tk(TokKind::TVarRef, "_" + rest.s))
+                end
+                pos = rest.p
+            end
+        elsif ch == 64 is
+            ;; @nazwa  |  @ nazwa in lista
+            let nm: Rd = read_ident_full(src, skip_ws(src, pos + 1))
+            let q: int = skip_ws(src, nm.p)
+            if peek_word(src, q) == "in" is
+                let kw: Rd = read_ident(src, q)
+                let r: Rd = read_line(src, skip_ws(src, kw.p))
+                toks.push(tk2(TokKind::TForIn, nm.s, r.s))
+                pos = r.p
+            else is
+                toks.push(tk(TokKind::TVarRef, nm.s))
+                pos = q
+            end
+        elsif ch == 37 is
+            ;; %nazwa[:typ] = wartość
+            let nm: Rd = read_ident_full(src, skip_ws(src, pos + 1))
+            let mut q: int = skip_ws(src, nm.p)
+            let mut typ: string = ""
+            if at(src, q) == 58 is
+                let t: Rd = read_ident_full(src, skip_ws(src, q + 1))
+                typ = t.s
+                q = t.p
+            end
+            q = skip_ws(src, q)
+            if at(src, q) == 61 is
+                let r: Rd = read_line(src, skip_ws(src, q + 1))
+                toks.push(tk3(TokKind::TVarDecl, nm.s, typ, r.s))
+                pos = r.p
+            else is
+                toks.push(tk(TokKind::TIdent, "%" + nm.s))
+                pos = q
+            end
+        elsif ch == 63 is
+            ;; ? ok | ? err | ? switch x | ?~ warunek
+            let q: int = skip_ws(src, pos + 1)
+            if at(src, q) == 126 is
+                let r: Rd = read_line(src, skip_ws(src, q + 1))
+                toks.push(tk(TokKind::TWhileStart, r.s))
+                pos = r.p
+            else is
+                let kw: Rd = read_ident(src, q)
+                if kw.s == "ok" is
+                    toks.push(tk(TokKind::TIfOk, ""))
+                    let r: Rd = read_line(src, kw.p)
+                    pos = r.p
+                elsif kw.s == "err" is
+                    toks.push(tk(TokKind::TIfErr, ""))
+                    let r: Rd = read_line(src, kw.p)
+                    pos = r.p
+                elsif kw.s == "switch" is
+                    let r: Rd = read_line(src, skip_ws(src, kw.p))
+                    toks.push(tk(TokKind::TSwitchStart, r.s))
+                    pos = r.p
+                else is
+                    toks.push(tk(TokKind::TIdent, "?" + kw.s))
+                    pos = kw.p
+                end
+            end
+        elsif ch == 35 is
+            ;; # import  |  #! shebang
+            if c1 == 33 || (pos == 0 && c1 == 47) is
+                let r: Rd = read_line(src, pos + 1)
+                toks.push(tk(TokKind::TCommentLine, r.s))
+                pos = r.p
+            else is
+                let r: Rd = read_line(src, skip_ws(src, pos + 1))
+                let d: [string] = import_parse(r.s)
+                if d.len() == 2 is
+                    toks.push(Token { kind: TokKind::TImport, a: d[0], b: d[1], c: "", has: d[1] != "", num: 0 })
+                else is
+                    toks.push(tk(TokKind::TImport, r.s))
+                end
+                pos = r.p
+            end
+        elsif ch == 34 is
+            let r: Rd = read_string_lit(src, pos)
+            if r.p < 0 is
+                let lc: [int] = line_col(src, pos)
+                return LexResult { toks: toks, err: "Niezamknięty string w linii " + to_string(lc[0]), line: lc[0], col: lc[1] }
+            end
+            toks.push(tk(TokKind::TStringLit, r.s))
+            pos = r.p
+        elsif is_digit(ch) is
+            let r: Rd = read_number_text(src, pos)
+            toks.push(tk(TokKind::TNumber, r.s))
+            pos = r.p
+        elsif is_alpha(ch) is
+            let id: Rd = read_ident_full(src, pos)
+            if id.s == "done" is
+                toks.push(tk(TokKind::TDone, ""))
+                let r: Rd = read_line(src, id.p)
+                pos = r.p
+            elsif id.s == "using" is
+                let r: Rd = read_line(src, skip_ws(src, id.p))
+                toks.push(tk(TokKind::TUsing, "using " + r.s))
+                pos = r.p
+            elsif id.s == "true" is
+                toks.push(Token { kind: TokKind::TBool, a: "", b: "", c: "", has: true, num: 1 })
+                pos = id.p
+            elsif id.s == "false" is
+                toks.push(Token { kind: TokKind::TBool, a: "", b: "", c: "", has: true, num: 0 })
+                pos = id.p
+            else is
+                toks.push(tk(TokKind::TIdent, id.s))
+                pos = id.p
+            end
+        elsif ch == 47 || ch == 46 is
+            ;; ścieżka: /usr/bin, ./x
+            let mut path: string = str_from_byte(ch)
+            let mut q: int = pos + 1
+            while q < n is
+                let d: int = byte_at(src, q)
+                if is_alnum(d) || d == 47 || d == 46 || d == 45 || d == 95 is
+                    path = path + str_from_byte(d)
+                    q += 1
+                else is break end
+            end
+            toks.push(tk(TokKind::TIdent, path))
+            pos = q
+        elsif ch == 61 is
+            pos += 1
+        else is
+            return lex_fail(src, toks, "Nieoczekiwany znak '" + str_from_byte(ch) + "'", pos)
+        end
+    end
+    toks.push(tk(TokKind::TEof, ""))
+    return LexResult { toks: toks, err: "", line: 0, col: 0 }
+end
+
+;; parse_import_line wymaga parser_spec, ale lekser jest pierwszy w łańcuchu — krótka kopia
+;; logiki (spec, detail); pełna wersja i testy są w parser_spec.
+fn import_parse(line0: string) -> [string] is
+    let line: string = str::trim(line0)
+    if !line.starts_with("<") is
+        let ar: int = line.index_of("<-")
+        if ar >= 0 is
+            return [import_norm(str::trim(str::slice(line, 0, ar))), str::trim(str::slice(line, ar + 2, line.len()))]
+        end
+        if line == "" is return [] end
+        return [import_norm(line), ""]
+    end
+    let close1: int = line.index_of(">")
+    if close1 < 0 is return [] end
+    let spec_raw: string = str::trim(str::slice(line, 1, close1))
+    let rest: string = str::trim(str::slice(line, close1 + 1, line.len()))
+    let mut detail: string = ""
+    if rest.starts_with("|") is
+        let ap: string = str::trim(str::slice(rest, 1, rest.len()))
+        if ap.starts_with("<") && ap.ends_with(">") is
+            detail = str::trim(str::slice(ap, 1, ap.len() - 1))
+        elsif ap != "" is
+            detail = str::trim(str::remove_prefix(ap, "<"))
+        end
+    end
+    if spec_raw == "" is return [] end
+    return [import_norm(spec_raw), detail]
+end
+
+fn import_norm(raw: string) -> string is
+    if raw.starts_with("std/") is return "main/" + str::slice(raw, 4, raw.len()) end
+    if raw.starts_with("virus/") is return "bit/" + str::slice(raw, 6, raw.len()) end
+    if raw.starts_with("community/") is return "github/" + str::slice(raw, 10, raw.len()) end
+    return raw
+end
