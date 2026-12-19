@@ -1,0 +1,136 @@
+using "2026"
+;; core_hk — minimalny czytnik/pisarz formatu .hk (`[sekcja]`, `-> klucz => wartość`,
+;; komentarze `!` / `;;`). Zastępuje crate hk-parser tam, gdzie wystarcza płaska
+;; mapa sekcja->klucz (config.hk, Bit.hk w `hl info`). Pełny parser to biblioteka hk-parser z bit.io.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+mod core_sys
+
+struct Hk is
+    pub sections: [string]
+    pub keys: [string]    ;; "sekcja\u001fklucz"
+    pub vals: [string]
+end
+
+pub fn hk_new() -> Hk is
+    return Hk { sections: [], keys: [], vals: [] }
+end
+
+fn kk(section: string, key: string) -> string is
+    return section + "\x1f" + key
+end
+
+pub fn hk_set(h: Hk, section: string, key: string, value: string) is
+    if !h.sections.contains(section) is h.sections.push(section) end
+    let k: string = kk(section, key)
+    let mut i: int = 0
+    while i < h.keys.len() is
+        if h.keys[i] == k is
+            h.vals[i] = value
+            return
+        end
+        i += 1
+    end
+    h.keys.push(k)
+    h.vals.push(value)
+end
+
+pub fn hk_get(h: Hk, section: string, key: string) -> string is
+    let k: string = kk(section, key)
+    let mut i: int = 0
+    while i < h.keys.len() is
+        if h.keys[i] == k is return h.vals[i] end
+        i += 1
+    end
+    return ""
+end
+
+pub fn hk_has(h: Hk, section: string, key: string) -> bool is
+    return h.keys.contains(kk(section, key))
+end
+
+pub fn hk_remove(h: Hk, section: string, key: string) is
+    let k: string = kk(section, key)
+    let mut i: int = 0
+    while i < h.keys.len() is
+        if h.keys[i] == k is
+            h.vals[i] = ""
+            h.keys[i] = "\x1f"
+            return
+        end
+        i += 1
+    end
+end
+
+;; zwraca błąd ("" = ok) w h.err nie ma — błędy zgłasza `hk_parse_error`
+pub fn hk_parse(src: string) -> Hk is
+    let h: Hk = hk_new()
+    let mut section: string = ""
+    for line0 in str::split(src, "\n") is
+        let line: string = str::trim(line0)
+        if line == "" || line.starts_with("!") || line.starts_with(";;") is continue end
+        if line.starts_with("[") && line.ends_with("]") is
+            section = str::trim(str::slice(line, 1, line.len() - 1))
+            if !h.sections.contains(section) is h.sections.push(section) end
+            continue
+        end
+        if line.starts_with("->") && !line.starts_with("-->") is
+            let rest: string = str::trim(str::slice(line, 2, line.len()))
+            let p: int = rest.index_of("=>")
+            if p >= 0 is
+                let key: string = str::trim(str::slice(rest, 0, p))
+                let val: string = str::trim(str::slice(rest, p + 2, rest.len()))
+                hk_set(h, section, key, val)
+            else is
+                hk_set(h, section, rest, "")
+            end
+        end
+    end
+    return h
+end
+
+pub fn hk_parse_error(src: string) -> string is
+    let mut n: int = 0
+    for line0 in str::split(src, "\n") is
+        n += 1
+        let line: string = str::trim(line0)
+        if line == "" || line.starts_with("!") || line.starts_with(";;") || line.starts_with("[") is
+            if line.starts_with("[") && !line.ends_with("]") is return "linia " + to_string(n) + ": niezamknięte `[`" end
+            continue
+        end
+        if line.starts_with("->") || line.starts_with("-->") is
+            if !line.contains("=>") && !line.starts_with("->") && !line.starts_with("-->") is return "linia " + to_string(n) + ": brak `=>`" end
+            continue
+        end
+        return "linia " + to_string(n) + ": nieoczekiwany tekst `" + line + "`"
+    end
+    return ""
+end
+
+pub fn hk_to_string(h: Hk) -> string is
+    let mut out: string = ""
+    for sec in h.sections is
+        out = out + "[" + sec + "]\n"
+        let mut i: int = 0
+        while i < h.keys.len() is
+            let k: string = h.keys[i]
+            if k.starts_with(sec + "\x1f") is
+                let key: string = str::slice(k, sec.len() + 1, k.len())
+                out = out + "-> " + key + " => " + h.vals[i] + "\n"
+            end
+            i += 1
+        end
+        out = out + "\n"
+    end
+    return out
+end
+
+pub fn hk_load(path: string) -> Hk is
+    if !fs::exists(path) is return hk_new() end
+    return hk_parse(fs::read(path))
+end
+
+pub fn hk_save(h: Hk, path: string) -> bool is
+    core_sys::mkdir_p(core_sys::dirname(path))
+    return fs::write(path, hk_to_string(h))
+end
