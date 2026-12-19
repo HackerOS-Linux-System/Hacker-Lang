@@ -1,0 +1,61 @@
+using "2026"
+;; compiler_lib — kompilacja .hl → .bc (port compiler/src/lib.rs).
+use "std -> fs" from "fs"
+use "std -> strings" from "str"
+mod parser_ast
+mod parser_gen
+mod parser_parser
+mod compiler_bytecode
+mod compiler_cache
+mod compiler_lower
+mod compiler_optimize
+mod core_sys
+
+struct CompileRes is
+    pub ok: bool
+    pub path: string
+    pub error: string
+end
+
+pub fn compile_source_to_module(source: string, source_path: string) -> compiler_bytecode::Module is
+    let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, source_path, parser_gen::gen_number(meta.gen))
+    compiler_optimize::optimize_module(m)
+    return m
+end
+
+pub fn compile_source_to_bc(source: string, source_path: string, out_path: string) -> CompileRes is
+    let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if meta.err != "" is return CompileRes { ok: false, path: "", error: meta.err } end
+    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, source_path, parser_gen::gen_number(meta.gen))
+    compiler_optimize::optimize_module(m)
+    let mut bc: string = out_path
+    if bc == "" is
+        let dir: string = core_sys::dirname(source_path)
+        let mut stem: string = core_sys::basename(source_path)
+        let dot: int = core_sys::rfind(stem, 46)
+        if dot > 0 is stem = str::slice(stem, 0, dot) end
+        bc = core_sys::path_join(dir, stem + ".bc")
+    end
+    if !compiler_cache::write_bc_file(m, bc) is return CompileRes { ok: false, path: "", error: "Zapis .bc: " + bc } end
+    return CompileRes { ok: true, path: bc, error: "" }
+end
+
+pub fn compile_hl_to_bc(source_path: string, out_path: string) -> CompileRes is
+    if !fs::exists(source_path) is return CompileRes { ok: false, path: "", error: "Plik nie istnieje: " + source_path } end
+    return compile_source_to_bc(fs::read(source_path), source_path, out_path)
+end
+
+;; kompilacja z cache (~/.hackeros/hacker-lang/cache/<fnv1a>.bc)
+pub fn compile_to_cache(source: string, source_path: string) -> CompileRes is
+    compiler_cache::ensure_cache_dir()
+    compiler_cache::cache_cleanup_if_needed()
+    let hash: string = compiler_cache::fnv1a(source, source_path)
+    let cp: string = compiler_cache::bc_cache_path(hash)
+    if fs::exists(cp) is
+        if !fs::exists(source_path) || fs::modified_time(cp) >= fs::modified_time(source_path) is
+            return CompileRes { ok: true, path: cp, error: "" }
+        end
+    end
+    return compile_source_to_bc(source, source_path, cp)
+end
