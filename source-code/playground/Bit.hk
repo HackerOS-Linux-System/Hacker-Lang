@@ -1,0 +1,32 @@
+[package]
+-> name        => hl-playground
+-> version     => 2.0.0
+-> description => Hacker Lang w przeglądarce — H# skompilowany do WebAssembly (biblioteka wasm z bit.io)
+-> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
+-> license     => MPL-2.0
+-> lang        => h#
+
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[build]
+-> link => static
+
+[default-build]
+-> profile => release
+-> emit    => bin
+-> target  => wasm
+
+[dependencies]
+-> wasm => newest
+
+[commands]
+-> sync
+--> run => ./scripts/sync-modules.sh
+--> description => Skopiuj wspólne moduły czystego parsera/kompilatora/VM z ../{parser,syntax,core,compiler,jit}/src
+-> serve
+--> run => python3 -m http.server 8080 -d build
+--> description => Serwuj playground lokalnie (WASM wymaga HTTP)
