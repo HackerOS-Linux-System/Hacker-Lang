@@ -1,0 +1,88 @@
+using "2026"
+;; compiler_cache — zapis/odczyt plików .bc i cache bytecode (~/.hackeros/hacker-lang/cache).
+;; Wydzielone z compiler_bytecode, żeby sam format bytecode'u był wolny od I/O (playground WASM).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+mod parser_ast
+mod core_sys
+mod compiler_bytecode
+
+pub let CACHE_MAX_FILES: int = 30
+
+pub fn write_bc_file(m: compiler_bytecode::Module, path: string) -> bool is
+    let ok: bool = fs::write(path, compiler_bytecode::module_to_text(m))
+    if ok is core_sys::system("chmod 755 " + core_sys::sq(path)) end
+    return ok
+end
+
+pub fn read_bc_file(path: string, m: compiler_bytecode::Module) -> string is
+    if !fs::exists(path) is return "Odczyt .bc: " + path + ": No such file or directory" end
+    return compiler_bytecode::module_from_text(fs::read(path), m)
+end
+
+pub fn is_bc_file(path: string) -> bool is
+    if !fs::is_file(path) is return false end
+    let head: string = str::slice(fs::read(path), 0, 80)
+    let mut s: string = head
+    if s.starts_with("#!") is
+        let nl: int = s.index_of("\n")
+        if nl >= 0 is s = str::slice(s, nl + 1, s.len()) end
+    end
+    return s.starts_with(compiler_bytecode::BC_MAGIC)
+end
+
+;; ── cache ────────────────────────────────────────────────────────────────────
+pub fn cache_dir() -> string is
+    return core_sys::home() + "/.hackeros/hacker-lang/cache"
+end
+
+pub fn bc_cache_path(hash: string) -> string is
+    return cache_dir() + "/" + hash + ".bc"
+end
+
+pub fn ensure_cache_dir() is
+    core_sys::mkdir_p(cache_dir())
+end
+
+;; FNV-1a 64-bit (arytmetyka modulo 2^63 w i64 — spójna dla zapisu i odczytu)
+pub fn fnv1a(source: string, path: string) -> string is
+    let mut h: int = 1469598103934665603
+    let all: string = source + "\x00" + path
+    let mut i: int = 0
+    while i < all.len() is
+        h = (h ^ byte_at(all, i)) * 1099511628211
+        i += 1
+    end
+    return to_string(h)
+end
+
+pub fn cache_cleanup_if_needed() is
+    let r: core_sys::Run = core_sys::run_capture("ls -1t " + core_sys::sq(cache_dir()) + " 2>/dev/null | grep '\\.bc$'")
+    let files: [string] = str::split(core_sys::trim_nl(r.out), "\n")
+    if files.len() <= CACHE_MAX_FILES is return end
+    let mut i: int = CACHE_MAX_FILES
+    while i < files.len() is
+        if files[i] != "" is fs::remove(cache_dir() + "/" + files[i]) end
+        i += 1
+    end
+end
+
+pub fn cache_clean_all() -> int is
+    let d: string = cache_dir()
+    if !fs::exists(d) is return 0 end
+    let r: core_sys::Run = core_sys::run_capture("ls -1 " + core_sys::sq(d) + " | grep -c '\\.bc$'")
+    let n: int = parser_ast::str_to_int_safe(str::trim(r.out))
+    fs::rmdir_all(d)
+    return n
+end
+
+;; lista (nazwa, rozmiar) posortowana od najnowszych
+pub fn cache_list() -> [[string]] is
+    let r: core_sys::Run = core_sys::run_capture("cd " + core_sys::sq(cache_dir()) + " 2>/dev/null && ls -1t | grep '\\.bc$' | while read f; do printf '%s %s\\n' \"$f\" \"$(stat -c %s \"$f\")\"; done")
+    let mut out: [[string]] = []
+    for l in str::split(core_sys::trim_nl(r.out), "\n") is
+        let p: [string] = str::split(l, " ")
+        if p.len() == 2 is out.push(p) end
+    end
+    return out
+end
