@@ -1,0 +1,373 @@
+using "2026"
+;; cli_hlib — `hl hlib <akcja>` (port cli/src/hlib_cmd.rs). Całość operacji na archiwach
+;; idzie przez hlib API (core_hlib → biblioteka `hlib` z bit.io); tu jest tylko UX CLI.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> colors" from "colors"
+use "bit -> hlib" from "hlib"
+mod parser_ast
+mod core_sys
+mod core_hlib
+
+fn ok_line(msg: string) is write(colors::bold(colors::green("✓")) + " " + msg) end
+fn err_line(msg: string) is core_sys::eprint(colors::bold(colors::red("BŁĄD")) + " " + msg) end
+
+fn flag_value(args: [string], name: string, default: string) -> string is
+    let mut i: int = 0
+    while i < args.len() - 1 is
+        if args[i] == name is return args[i + 1] end
+        i += 1
+    end
+    return default
+end
+
+fn flag_values(args: [string], name: string) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < args.len() - 1 is
+        if args[i] == name is out.push(args[i + 1]) end
+        i += 1
+    end
+    return out
+end
+
+fn has_flag(args: [string], name: string) -> bool is
+    return args.contains(name)
+end
+
+;; pozycyjne (pomija flagi i ich wartości)
+fn positionals(args: [string], valued: [string]) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < args.len() is
+        let a: string = args[i]
+        if a.starts_with("-") is
+            if valued.contains(a) is i += 1 end
+        else is out.push(a) end
+        i += 1
+    end
+    return out
+end
+
+fn json_s(s: string) -> string is return hlib::quote_json(s) end
+
+pub fn run(action: string, args: [string]) -> int is
+    if action == "build" is return cmd_build(args) end
+    if action == "inspect" is return cmd_inspect(args) end
+    if action == "verify" is return cmd_verify(args) end
+    if action == "keygen" is return cmd_keygen(args) end
+    if action == "pubkey" is return cmd_pubkey(args) end
+    if action == "fingerprint" is return cmd_fingerprint(args) end
+    if action == "bind" is return cmd_bind(args) end
+    if action == "extract" is return cmd_extract(args) end
+    if action == "list" is return cmd_list(args) end
+    if action == "find" is return cmd_find(args) end
+    if action == "install" is return cmd_install(args) end
+    if action == "remove" is return cmd_remove(args) end
+    err_line("Nieznana akcja hlib: '" + action + "'. Dostępne: build inspect verify keygen pubkey fingerprint bind extract list find install remove")
+    return 2
+end
+
+fn read_key(path: string) -> string is
+    if !fs::exists(path) is return "" end
+    return str::trim(fs::read(path))
+end
+
+fn cmd_build(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["-o", "--output", "--lib-version", "--sign", "--description", "--author", "--dep", "--extra", "--level"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib build <plik.hl> [-o wyjście.hlib] [--lib-version X] [--with-bytecode] [--sign klucz] [--extra plik]...")
+        return 2
+    end
+    let file: string = pos[0]
+    if !fs::exists(file) is
+        err_line("Plik nie istnieje: " + file)
+        return 1
+    end
+    let mut stem: string = core_sys::basename(file)
+    let dot: int = core_sys::rfind(stem, 46)
+    if dot > 0 is stem = str::slice(stem, 0, dot) end
+    let version: string = flag_value(args, "--lib-version", "0.1.0")
+    let mut out: string = flag_value(args, "-o", flag_value(args, "--output", ""))
+    if out == "" is out = stem + "-" + version + ".hlib" end
+    let source: string = fs::read(file)
+    let mut bytecode: string = ""
+    if has_flag(args, "--with-bytecode") is
+        let tmp: string = fs::temp_file("hl_bc_")
+        core_sys::system(core_sys::sq(osenv::get_or("HL_SELF", "hl")) + " compile " + core_sys::sq(file) + " -o " + core_sys::sq(tmp) + " > /dev/null")
+        bytecode = fs::read(tmp)
+        fs::remove(tmp)
+    end
+    let mut key: string = ""
+    let keyfile: string = flag_value(args, "--sign", "")
+    if keyfile != "" is
+        key = read_key(keyfile)
+        if key == "" is
+            err_line("Nie można odczytać klucza: " + keyfile)
+            return 1
+        end
+    end
+    let e: string = core_hlib::build_archive(stem, version, source, bytecode, out, key)
+    if e != "" is
+        err_line("Budowa .hlib: " + e)
+        return 1
+    end
+    ok_line(colors::bright_white(out) + " (" + stem + " " + version + "), " + to_string(fs::size(out)) + " B" + sig_note(key))
+    return 0
+end
+
+fn sig_note(key: string) -> string is
+    if key != "" is return ", podpisany Ed25519" end
+    return ", niepodpisany"
+end
+
+fn cmd_inspect(args: [string]) -> int is
+    let pos: [string] = positionals(args, [])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib inspect <plik.hlib> [--json]")
+        return 2
+    end
+    let path: string = pos[0]
+    let txt: string = core_hlib::manifest_text(path)
+    if txt == "" is
+        err_line("Nie można odczytać manifestu: " + path)
+        return 1
+    end
+    if has_flag(args, "--json") is
+        write(txt)
+        return 0
+    end
+    let m: core_hlib::ManifestInfo = core_hlib::parse_manifest(path)
+    write(colors::bold(colors::bright_cyan("=== .hlib ===")))
+    write("  Plik:      " + path)
+    write("  Nazwa:     " + colors::bold(m.name) + " " + m.version)
+    write("  Język:     " + m.language + " " + m.language_version)
+    if m.description != "" is write("  Opis:      " + m.description) end
+    if m.authors.len() > 0 is write("  Autorzy:   " + str::join(m.authors, ", ")) end
+    write("  Utworzono: " + m.created_at)
+    write("  Podpis:    " + sig_text(m.signed))
+    write("  Artefakty: " + to_string(m.artifacts.len()))
+    for a in m.artifacts is
+        write("    " + colors::bright_white(a[0]) + "  " + colors::bright_black(a[1] + " " + a[2] + " " + a[3] + " B"))
+    end
+    if m.deps.len() > 0 is
+        write("  Zależności:")
+        for d in m.deps is write("    " + d[0] + " " + d[1]) end
+    end
+    if m.exports.len() > 0 is
+        write("  Eksporty (" + to_string(m.exports.len()) + "):")
+        for x in m.exports is write("    " + x[0] + " " + colors::bright_white(x[1]) + "  " + colors::bright_black(x[2])) end
+    end
+    return 0
+end
+
+fn sig_text(signed: bool) -> string is
+    if signed is return "Ed25519" end
+    return "brak"
+end
+
+fn cmd_verify(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["--pubkey"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib verify <plik.hlib> [--pubkey HEX]... [--require-signed] [--json]")
+        return 2
+    end
+    let keys: [string] = flag_values(args, "--pubkey")
+    let mut key: string = ""
+    if keys.len() > 0 is key = keys[0] end
+    let rep: [string] = core_hlib::verify_report(pos[0], key)
+    if rep[0] == "error" is
+        err_line(rep[1])
+        return 1
+    end
+    let ok: bool = rep[0] == "true"
+    let signed: bool = rep[1] == "true"
+    let trusted: bool = rep[3] == "true"
+    let mut success: bool = ok
+    if has_flag(args, "--require-signed") && !(signed && trusted) is success = false end
+    if has_flag(args, "--json") is
+        let mut problems: [string] = []
+        let mut i: int = 4
+        while i < rep.len() is
+            problems.push(json_s(rep[i]))
+            i += 1
+        end
+        write("{\"ok\":" + to_string(success) + ",\"signed\":" + rep[1] + ",\"signature_valid\":" + rep[2] + ",\"trusted\":" + rep[3] + ",\"problems\":[" + str::join(problems, ",") + "]}")
+    else is
+        if success is ok_line(pos[0] + ": OK (podpis: " + sig_text(signed) + ", zaufany: " + rep[3] + ")")
+        else is
+            err_line(pos[0] + ": weryfikacja nieudana")
+            let mut i: int = 4
+            while i < rep.len() is
+                write("  - " + rep[i])
+                i += 1
+            end
+            if has_flag(args, "--require-signed") && !(signed && trusted) is write("  - wymagany podpis zaufanym kluczem") end
+        end
+    end
+    if success is return 0 end
+    return 1
+end
+
+fn cmd_keygen(args: [string]) -> int is
+    let out: string = flag_value(args, "-o", flag_value(args, "--out", "hlib_signing.key"))
+    if fs::exists(out) && !has_flag(args, "--force") is
+        err_line(out + " już istnieje (użyj --force)")
+        return 1
+    end
+    let kp: [string] = core_hlib::keygen()
+    fs::write(out, kp[0] + "\n")
+    core_sys::system("chmod 600 " + core_sys::sq(out))
+    ok_line("Klucz prywatny: " + out + " (chmod 600) — NIE udostępniaj")
+    write("  Klucz publiczny: " + colors::bold(kp[1]))
+    return 0
+end
+
+fn cmd_pubkey(args: [string]) -> int is
+    let pos: [string] = positionals(args, [])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib pubkey <plik_klucza>")
+        return 2
+    end
+    let pk: string = core_hlib::pubkey_of(read_key(pos[0]))
+    if pk == "" is
+        err_line("Nieprawidłowy klucz prywatny")
+        return 1
+    end
+    write(pk)
+    return 0
+end
+
+fn cmd_fingerprint(args: [string]) -> int is
+    let pos: [string] = positionals(args, [])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib fingerprint <klucz_publiczny_hex>")
+        return 2
+    end
+    write(hlib::sha256_hex(hlib::buf_from_str(pos[0])))
+    return 0
+end
+
+fn cmd_bind(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["-i", "--into"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib bind <plik.hlib> [-i hlibs]")
+        return 2
+    end
+    let into: string = flag_value(args, "-i", flag_value(args, "--into", "hlibs"))
+    core_sys::mkdir_p(into)
+    let dest: string = core_sys::path_join(into, core_sys::basename(pos[0]))
+    fs::copy(pos[0], dest)
+    ok_line("Dowiązano: " + dest)
+    return 0
+end
+
+fn cmd_extract(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["-i", "--into", "--entry"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib extract <plik.hlib> [-i katalog] [--entry ścieżka]")
+        return 2
+    end
+    let into: string = flag_value(args, "-i", flag_value(args, "--into", "."))
+    let entry: string = flag_value(args, "--entry", "")
+    core_sys::mkdir_p(into)
+    let mut e: string = ""
+    if entry != "" is e = core_hlib::extract_entry(pos[0], entry, into) else is e = core_hlib::extract_all(pos[0], into) end
+    if e != "" is
+        err_line(e)
+        return 1
+    end
+    ok_line("Wypakowano do " + into)
+    return 0
+end
+
+fn hlib_dirs() -> [string] is
+    return core_hlib::search_dirs("", fs::cwd())
+end
+
+fn cmd_list(args: [string]) -> int is
+    let mut found: [string] = []
+    for d in core_hlib::search_dirs("*", fs::cwd()) is
+        if fs::is_dir(d) is
+            for n in core_sys::sort_strings(fs::list_dir(d)) is
+                if n.ends_with(".hlib") is found.push(core_sys::path_join(d, n)) end
+            end
+        end
+    end
+    if has_flag(args, "--json") is
+        let mut q: [string] = []
+        for f in found is q.push(json_s(f)) end
+        write("[" + str::join(q, ",") + "]")
+        return 0
+    end
+    write(colors::bold(colors::bright_cyan("=== Zainstalowane .hlib (hackerlang) ===")))
+    if found.len() == 0 is write("  " + colors::bright_black("(brak)")) end
+    for f in found is write("  " + f) end
+    return 0
+end
+
+fn cmd_find(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["--req"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib find <nazwa> [--req ZAKRES] [--json]")
+        return 2
+    end
+    let p: string = core_hlib::find_path(pos[0], flag_value(args, "--req", "*"), fs::cwd())
+    if p == "" is
+        err_line("Nie znaleziono: " + pos[0])
+        return 1
+    end
+    if has_flag(args, "--json") is write("{\"path\":" + json_s(p) + "}") else is write(p) end
+    return 0
+end
+
+fn cmd_install(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["--dir", "--pubkey"])
+    if pos.len() == 0 is
+        err_line("Użycie: hl hlib install <plik.hlib> [--dir D] [--pubkey HEX] [--require-signed] [--force]")
+        return 2
+    end
+    let keys: [string] = flag_values(args, "--pubkey")
+    let mut key: string = ""
+    if keys.len() > 0 is key = keys[0] end
+    let l: core_hlib::Loaded = core_hlib::open_verified(pos[0], key)
+    if !l.ok is
+        err_line(l.error)
+        return 1
+    end
+    if has_flag(args, "--require-signed") && !l.trusted is
+        err_line("Archiwum nie jest podpisane zaufanym kluczem (--require-signed)")
+        return 1
+    end
+    let m: core_hlib::ManifestInfo = core_hlib::parse_manifest(pos[0])
+    let mut dir: string = flag_value(args, "--dir", "")
+    if dir == "" is dir = core_sys::home() + "/.hackeros/Hacker-Lang/hlibs" end
+    core_sys::mkdir_p(dir)
+    let dest: string = core_sys::path_join(dir, m.name + "-" + m.version + ".hlib")
+    if fs::exists(dest) && !has_flag(args, "--force") is
+        err_line(dest + " już istnieje (użyj --force)")
+        return 1
+    end
+    fs::copy(pos[0], dest)
+    ok_line("Zainstalowano " + colors::bright_white(m.name + " " + m.version) + " → " + dest)
+    return 0
+end
+
+fn cmd_remove(args: [string]) -> int is
+    let pos: [string] = positionals(args, ["--dir"])
+    if pos.len() < 2 is
+        err_line("Użycie: hl hlib remove <nazwa> <wersja> [--dir D]")
+        return 2
+    end
+    let mut dir: string = flag_value(args, "--dir", "")
+    if dir == "" is dir = core_sys::home() + "/.hackeros/Hacker-Lang/hlibs" end
+    let p: string = core_sys::path_join(dir, pos[0] + "-" + pos[1] + ".hlib")
+    if !fs::exists(p) is
+        err_line("Nie znaleziono: " + p)
+        return 1
+    end
+    fs::remove(p)
+    ok_line("Usunięto " + p)
+    return 0
+end
