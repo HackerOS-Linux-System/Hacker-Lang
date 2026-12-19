@@ -1,0 +1,293 @@
+using "2026"
+;; shell_lib — REPL i tryb powłoki (port shell/src: lib.rs, builtins.rs, prompt.rs, completion.rs).
+;; Edycję linii/historię/uzupełnianie zapewnia `bash read -e` (readline) wywołany przez libc `system`,
+;; zamiast crate'a rustyline; kod wykonania to ten sam pipeline co `hl run` (lint → parse → exec).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> colors" from "colors"
+mod parser_ast
+mod parser_parser
+mod core_env
+mod core_sys
+mod core_exec
+mod core_diagnostics
+mod core_config
+
+pub let HISTORY_FILE: string = ".hl_history"
+pub let HLRC_FILE: string = ".hlrc"
+
+;; ── wykonanie źródła z diagnostyką ───────────────────────────────────────────
+;; zwraca kod wyjścia
+pub fn execute_source(source: string, filename: string, env: core_env::Env) -> int is
+    let trimmed: string = str::trim(source)
+    if trimmed == "" is return env.last_exit end
+    let b: int = try_builtin(trimmed, env)
+    if b >= 0 is
+        env.last_exit = b
+        return b
+    end
+    let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
+    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
+    if diags.len() > 0 is
+        core_diagnostics::emit_all(diags, filename, source)
+        let sum: core_diagnostics::DiagSummary = core_diagnostics::summary_of(diags)
+        core_diagnostics::summary_print(sum)
+        if core_diagnostics::summary_has_errors(sum) is
+            env.last_exit = 2
+            return 2
+        end
+    end
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is
+        core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), filename, source)
+        env.last_exit = 2
+        return 2
+    end
+    core_env::set_var(env, "HL_GEN", core_env::Value::VStr(to_string(parser_gen_number(p))))
+    let r: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, env)
+    if r.fatal != "" is
+        core_diagnostics::emit(core_diagnostics::diag_note(core_diagnostics::error_to_diag(r.fatal), "blad runtime"), filename, source)
+        env.last_exit = 1
+        return 1
+    end
+    env.last_exit = r.code
+    return r.code
+end
+
+fn parser_gen_number(p: parser_parser::ParseOut) -> int is
+    if p.gen.n == 2147483647 is return 2 end
+    return p.gen.n
+end
+
+;; ── wbudowane komendy REPL: -1 = to nie builtin ──────────────────────────────
+fn try_builtin(line: string, env: core_env::Env) -> int is
+    let t: string = str::trim(line)
+    let sp: int = t.index_of(" ")
+    let mut cmd: string = t
+    let mut rest: string = ""
+    if sp >= 0 is
+        cmd = str::slice(t, 0, sp)
+        rest = str::trim(str::slice(t, sp + 1, t.len()))
+    end
+    if cmd == "cd" is
+        let mut target: string = rest
+        if target == "" is target = core_sys::home() end
+        if fs::is_dir(target) is
+            fs::chdir(target)
+            return 0
+        end
+        core_sys::eprint(colors::red("cd error") + ": nie można przejść do '" + target + "'")
+        return 1
+    end
+    if cmd == "exit" || cmd == "quit" is
+        if parser_ast::is_int_str(rest) is exit(parser_ast::str_to_int_safe(rest)) end
+        exit(0)
+    end
+    if cmd == "help" is
+        print_help()
+        return 0
+    end
+    if cmd == "vars" is
+        write(colors::bold(colors::cyan("=== Hacker Lang Variables ===")))
+        for name in core_sys::sort_strings(env.names) is
+            if core_env::has_var(env, name) is
+                write("  " + colors::yellow("%") + " " + colors::bright_white(name) + " = " + colors::green(core_env::value_to_string(core_env::get_var(env, name))))
+            end
+        end
+        return 0
+    end
+    if cmd == "funcs" is
+        write(colors::bold(colors::cyan("=== Defined Functions ===")))
+        for name in core_sys::sort_strings(env.fnames) is write("  " + colors::yellow(":") + " " + colors::bright_white(name) + "()") end
+        return 0
+    end
+    if cmd == "clear" || cmd == "cls" is
+        print("\x1b[2J\x1b[H")
+        return 0
+    end
+    return -1
+end
+
+fn print_help() is
+    write(colors::bright_white("
+  Hacker Lang gen 2 — Referencja składni
+  ── GEN 1 ────────────────────────────────────────────────────
+  PRINT:     ~> tekst          -- wypisz tekst (@var interpolacja)
+  CMD:       >  komenda        -- uruchom komendę
+  SUDO:      ^> komenda        -- uruchom z sudo
+  ISO:       -> komenda        -- izolacja namespace
+  ISO+SU:    ^-> komenda       -- sudo + izolacja
+  VARS:      >> komenda        -- komenda z @zmiennymi
+  HSH:       *> komenda        -- uruchom przez hsh -c
+  BG:        & komenda         -- uruchom w tle
+  VAR:       % n = val         -- zmienna lokalna
+  REF:       @nazwa            -- odwołanie do zmiennej
+  EXPORT:    => n = val        -- export do środowiska
+  PETLA:     _N > cmd          -- powtórz N razy
+  IMPORT:    << plik.hl        -- importuj plik .hl
+  GOROUTINE: :* [nazwa] def    -- goroutine (blok + done)
+  CHANNEL:   :** nazwa         -- zadeklaruj channel
+  CHAN-OP:   *-- nazwa         -- wyślij/odbierz channel
+  ── GEN 2 ────────────────────────────────────────────────────
+  TYPED VAR: % n: int = 42     -- typowana zmienna (int/float/str/bool)
+  ARITH:     $( expr ) -> @var -- arytmetyka natywna
+  PIPE:      > cmd |> @var     -- pipe wyniku do zmiennej
+  FOR-IN:    @ item in lista   -- pętla for-in (done)
+  WHILE:     ?~ warunek        -- pętla while (done)
+  SWITCH:    ? switch @var     -- switch/case (| wzorzec ... | * ... done)
+  BUILTIN:   /> cmd args       -- wbudowane coreutils (ls cat grep find ...)
+  HACKEROS:  || narzędzie args -- HackerOS API
+  ── WSPÓLNE ──────────────────────────────────────────────────
+  FUNC DEF:  : nazwa def ... done      FUNC CALL: -- nazwa
+  COND:      ? ok / ? err ... done
+  IMPORT:    # <main/lib> / # <bit/lib> / # <hlib/lib> / # <github/u/r>
+  DEP:       // narzędzie
+  COMMENTS:  ;; linia  ///  doc  // blok \\\\
+  BUILTINS:  cd, vars, funcs, help, clear, exit
+"))
+end
+
+;; ── prompt ───────────────────────────────────────────────────────────────────
+fn dir_short() -> string is
+    let cwd: string = fs::cwd()
+    let h: string = core_sys::home()
+    if cwd.starts_with(h) is return "~" + str::slice(cwd, h.len(), cwd.len()) end
+    return cwd
+end
+
+fn git_branch() -> string is
+    let r: core_sys::Run = core_sys::run_capture("git rev-parse --abbrev-ref HEAD 2>/dev/null")
+    let b: string = str::trim(r.out)
+    if r.code == 0 && b != "" && b != "HEAD" is return b end
+    return ""
+end
+
+pub fn render_prompt(exit_code: int) -> string is
+    let mut status: string = colors::bold(colors::green("✓"))
+    if exit_code != 0 is status = colors::bold(colors::red("✗(" + to_string(exit_code) + ")")) end
+    let b: string = git_branch()
+    let mut git: string = ""
+    if b != "" is git = " " + colors::magenta(" " + b) end
+    let mut pc: string = colors::bold(colors::cyan("»"))
+    if core_sys::run_capture("id -u").out == "0\n" is pc = colors::bold(colors::red("#")) end
+    let mut user: string = osenv::get("USER")
+    if user == "" is user = "hacker" end
+    let mut host: string = "hackeros"
+    if fs::exists("/etc/hostname") is host = str::trim(fs::read("/etc/hostname")) end
+    return "\n" + status + " " + colors::bold(colors::bright_green(user)) + "@" + colors::bright_cyan(host) + " " + colors::bold(colors::bright_yellow(dir_short())) + " " + colors::bold(colors::bright_magenta("hl")) + git + "\n" + pc + " "
+end
+
+;; ── odczyt linii (bash readline) ─────────────────────────────────────────────
+;; zwraca [linia] albo [] przy EOF (Ctrl+D)
+fn read_line_edit(prompt: string) -> [string] is
+    let tmp: string = fs::temp_file("hl_line_")
+    let hist: string = core_sys::home() + "/" + HISTORY_FILE
+    let script: string = "set -o history; HISTFILE=\"$1\"; history -r 2>/dev/null; IFS= read -r -e -p \"$2\" line; rc=$?; if [ $rc -eq 0 ] && [ -n \"$line\" ]; then history -s -- \"$line\"; history -w; fi; printf '%s' \"$line\" > \"$3\"; exit $rc"
+    let rc: int = core_sys::run_tty("bash -c " + core_sys::sq(script) + " hl " + core_sys::sq(hist) + " " + core_sys::sq(prompt) + " " + core_sys::sq(tmp))
+    let mut line: string = ""
+    if fs::exists(tmp) is
+        line = fs::read(tmp)
+        fs::remove(tmp)
+    end
+    if rc != 0 is return [] end
+    return [line]
+end
+
+fn is_block_start(line: string) -> bool is
+    let is_func: bool = line.starts_with(":") && !line.starts_with("::") && !line.starts_with(":*") && line.ends_with("def")
+    let is_gor: bool = line.starts_with(":*")
+    let is_cond: bool = line.starts_with("? ok") || line.starts_with("? err")
+    let is_for: bool = line.starts_with("@") && line.contains(" in ")
+    let is_while: bool = line.starts_with("?~")
+    let is_switch: bool = line.starts_with("? switch")
+    return is_func || is_gor || is_cond || is_for || is_while || is_switch
+end
+
+pub fn print_banner() is
+    write(colors::bold(colors::bright_cyan("
+    ██╗  ██╗ █████╗  ██████╗██╗  ██╗███████╗██████╗
+    ██║  ██║██╔══██╗██╔════╝██║ ██╔╝██╔════╝██╔══██╗
+    ███████║███████║██║     █████╔╝ █████╗  ██████╔╝
+    ██╔══██║██╔══██║██║     ██╔═██╗ ██╔══╝  ██╔══██╗
+    ██║  ██║██║  ██║╚██████╗██║  ██╗███████╗██║  ██║
+    ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
+    L A N G  gen 2  --  REPL")))
+end
+
+fn editor_loop(env: core_env::Env, ctx: string, show_hint: bool) is
+    if show_hint is write(colors::bright_black("  Wpisz 'help' aby zobaczyć składnię. Ctrl+D aby wyjść.\n")) end
+    let mut buf: string = ""
+    let mut in_multi: bool = false
+    while true is
+        let mut prompt: string = render_prompt(env.last_exit)
+        if in_multi is prompt = "  " + colors::bold(colors::bright_blue("...")) + " " end
+        let r: [string] = read_line_edit(prompt)
+        if r.len() == 0 is
+            write("\n" + colors::bright_cyan("Goodbye, hacker."))
+            break
+        end
+        let t: string = str::trim(r[0])
+        if t == "" is
+            if in_multi is
+                let src: string = buf
+                buf = ""
+                in_multi = false
+                execute_source(src, ctx, env)
+            end
+            continue
+        end
+        if is_block_start(t) && !in_multi is in_multi = true end
+        if in_multi is
+            buf = buf + t + "\n"
+            if t == "done" is
+                let src: string = buf
+                buf = ""
+                in_multi = false
+                execute_source(src, ctx, env)
+            end
+            continue
+        end
+        execute_source(t, ctx, env)
+    end
+end
+
+pub fn run_interactive(env: core_env::Env) is
+    print_banner()
+    editor_loop(env, "<repl>", true)
+end
+
+pub fn run_as_shell(config_path: string, env: core_env::Env) is
+    let mut rc: string = config_path
+    if rc == "" is rc = core_sys::home() + "/" + HLRC_FILE end
+    if fs::exists(rc) is execute_source(fs::read(rc), rc, env) end
+    core_env::set_var(env, "SHELL", core_env::Value::VStr(osenv::get("HL_SELF")))
+    core_env::set_var(env, "HL_SHELL_MODE", core_env::Value::VBool(true))
+    editor_loop(env, "<shell>", false)
+end
+
+;; uruchom plik; kod wyjścia
+pub fn run_file(path: string, env: core_env::Env) -> int is
+    let source: string = fs::read(path)
+    return execute_source(source, core_sys::basename(path), env)
+end
+
+;; ── uzupełnianie (lista kandydatów dla `hl complete <prefix>`) ───────────────
+pub fn completions(prefix: string) -> [string] is
+    let mut out: [string] = []
+    let words: [string] = ["~>", ">", "^>", "->", "^->", ">>", "*>", "/>", "||", "using", "done", "def", "ok", "err", "switch", "in", "true", "false",
+                           "upper", "lower", "len", "trim", "rev", "repeat", "replace", "contains", "startswith", "endswith", "split", "lines", "words",
+                           "abs", "ceil", "floor", "round", "max", "min", "rand", "env", "date", "time", "pid", "which", "exists", "isdir", "isfile",
+                           "basename", "dirname", "read", "set", "get", "type", "unset", "nl", "hr", "bold", "red", "green", "yellow", "cyan"]
+    for w in words is
+        if w.starts_with(prefix) is out.push(w) end
+    end
+    for n in core_exec_names() is
+        if n.starts_with(prefix) is out.push(n) end
+    end
+    return out
+end
+
+fn core_exec_names() -> [string] is
+    return ["cd", "vars", "funcs", "help", "clear", "exit"]
+end
