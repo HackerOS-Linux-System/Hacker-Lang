@@ -1,0 +1,45 @@
+[package]
+-> name        => hl
+-> version     => 2.0.0
+-> description => Hacker Lang (hl) — interpreter, kompilator bytecode i JIT (Cranelift) napisane w H#
+-> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
+-> license     => MPL-2.0
+-> lang        => h#
+
+[edition]
+-> edition   => 2026
+-> toolchain => 1.1
+
+[layout]
+-> src => src
+
+[build]
+-> link => static
+
+[default-build]
+-> profile => release
+-> emit    => bin
+
+[dependencies]
+! kolory terminala, diagnostyki (miette-like), API archiwów .hlib i bindingi Cranelift (JIT) z bit.io
+-> colors => newest
+-> nidus => newest
+-> hlib => newest
+-> cranelift => newest
+! pozostałe katalogi source-code/ (moduły `mod x` są szukane w ich src/)
+-> hl-compiler => path ../compiler
+-> hl-core => path ../core
+-> hl-coreutils => path ../coreutils
+-> hl-hlib => path ../hlib
+-> hl-jit => path ../jit
+-> hl-parser => path ../parser
+-> hl-shell => path ../shell
+-> hl-syntax => path ../syntax
+
+[commands]
+-> check
+--> run => h# check src/main.h#
+--> description => Sprawdź składnię i typy wszystkich modułów
+-> test
+--> run => h# test src/main.h#
+--> description => Testy jednostkowe (#[test])
