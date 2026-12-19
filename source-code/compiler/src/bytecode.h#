@@ -1,0 +1,300 @@
+using "2026"
+;; compiler_bytecode — definicja bytecode'u HL, pula stałych, tablica funkcji oraz format pliku .bc
+;; (port compiler/src/bytecode.rs + serialize.rs + cache.rs).
+;; Zamiast serde/bincode plik .bc to nagłówek binarny (HLBC + wersja) + tekstowy, linia-po-linii
+;; zapis modułu (łatwy do diffowania i do wczytania w wasm/playground bez bibliotek).
+use "std -> strings" from "str"
+use "std -> map" from "map"
+use "std -> conv" from "conv"
+use "std -> time" from "t"
+mod parser_ast
+
+pub let BC_MAGIC: string = "HLBC"
+pub let BC_VERSION: int = 4
+pub let BC_SHEBANG: string = "#!/usr/bin/env -S /usr/bin/hl run"
+
+enum Op is
+    LoadStr
+    LoadNum
+    LoadBool
+    LoadNil
+    GetVar
+    GetVarDyn
+    SetVar
+    SetEnv
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Neg
+    CmpEq
+    CmpNe
+    CmpLt
+    CmpLe
+    CmpGt
+    CmpGe
+    ToString
+    ToNumber
+    Truthy
+    Concat
+    JumpIfFalse
+    JumpIfTrue
+    Jump
+    Return
+    CallFunc
+    CallQuick
+    ExecCmd
+    ExecCapture
+    Print
+    ForInStart
+    ForInNext
+    HackerOsCall
+    SourceLine
+    Nop
+end
+
+;; Układ operandów (a,b,c,d; regs):
+;;  LoadStr a=dst b=idx | LoadNum a=dst b=idx | LoadBool a=dst b=0/1 | LoadNil a=dst
+;;  GetVar a=dst b=name | GetVarDyn a=dst b=name_reg | SetVar a=name b=src | SetEnv a=name b=src
+;;  Add..Mod a=dst b=x c=y | Neg a=dst b=src | Cmp* a=dst b=x c=y | ToString/ToNumber/Truthy a=dst b=src
+;;  Concat a=dst regs=części | JumpIf* a=cond b=offset | Jump a=offset | Return a=src (-1 = brak)
+;;  CallFunc a=name | CallQuick a=name b=arg c=dst | ExecCmd a=cmd b=mode c=dst
+;;  ExecCapture a=cmd b=mode c=dst_ec d=dst_out | Print a=src | ForInStart a=iter b=src
+;;  ForInNext a=iter b=dst c=end_off | HackerOsCall a=tool b=args c=dst | SourceLine a=line
+struct Insn is
+    pub op: Op
+    pub a: int
+    pub b: int
+    pub c: int
+    pub d: int
+    pub regs: [int]
+end
+
+pub fn insn(op: Op, a: int, b: int, c: int, d: int) -> Insn is
+    return Insn { op: op, a: a, b: b, c: c, d: d, regs: [] }
+end
+
+;; tryby komend (CmdMode)
+pub let CM_PLAIN: int = 0
+pub let CM_SUDO: int = 1
+pub let CM_ISOLATED: int = 2
+pub let CM_ISOLATED_SUDO: int = 3
+pub let CM_WITHVARS: int = 4
+pub let CM_WITHVARS_SUDO: int = 5
+pub let CM_WITHVARS_ISOLATED: int = 6
+pub let CM_BUILTIN: int = 7
+
+struct FuncEntry is
+    pub name: string
+    pub start: int
+    pub count: int
+end
+
+struct Module is
+    pub gen: int
+    pub source_path: string
+    pub compiled_at: int
+    pub hl_version: string
+    pub strings: [string]
+    pub numbers: [f64]
+    pub str_idx: map::Map<string, int>
+    pub num_idx: map::Map<string, int>
+    pub funcs: [FuncEntry]
+    pub insns: [Insn]
+    pub main_regs: int
+end
+
+pub fn module_new(source_path: string, gen: int) -> Module is
+    return Module {
+        gen: gen, source_path: source_path, compiled_at: t::now_ms() / 1000, hl_version: "gen 2",
+        strings: [], numbers: [], str_idx: map::Map::new(), num_idx: map::Map::new(),
+        funcs: [], insns: [], main_regs: 0
+    }
+end
+
+pub fn add_str(m: Module, s: string) -> int is
+    if m.str_idx.has(s) is return m.str_idx.get(s).unwrap_or(0) end
+    let i: int = m.strings.len()
+    m.str_idx.put(s, i)
+    m.strings.push(s)
+    return i
+end
+
+pub fn add_num(m: Module, n: f64) -> int is
+    let key: string = to_string(n)
+    if m.num_idx.has(key) is return m.num_idx.get(key).unwrap_or(0) end
+    let i: int = m.numbers.len()
+    m.num_idx.put(key, i)
+    m.numbers.push(n)
+    return i
+end
+
+pub fn find_str(m: Module, s: string) -> int is
+    if m.str_idx.has(s) is return m.str_idx.get(s).unwrap_or(-1) end
+    return -1
+end
+
+pub fn find_func(m: Module, name: string) -> int is
+    let mut i: int = 0
+    while i < m.funcs.len() is
+        if m.funcs[i].name == name is return i end
+        i += 1
+    end
+    return -1
+end
+
+pub fn rebuild_index(m: Module) is
+    m.str_idx.clear()
+    m.num_idx.clear()
+    let mut i: int = 0
+    while i < m.strings.len() is
+        m.str_idx.put(m.strings[i], i)
+        i += 1
+    end
+    i = 0
+    while i < m.numbers.len() is
+        m.num_idx.put(to_string(m.numbers[i]), i)
+        i += 1
+    end
+end
+
+;; ── nazwy opkodów (serializacja / dump) ──────────────────────────────────────
+pub fn op_names() -> [string] is
+    return ["LoadStr", "LoadNum", "LoadBool", "LoadNil", "GetVar", "GetVarDyn", "SetVar", "SetEnv",
+            "Add", "Sub", "Mul", "Div", "Mod", "Neg", "CmpEq", "CmpNe", "CmpLt", "CmpLe", "CmpGt", "CmpGe",
+            "ToString", "ToNumber", "Truthy", "Concat", "JumpIfFalse", "JumpIfTrue", "Jump", "Return",
+            "CallFunc", "CallQuick", "ExecCmd", "ExecCapture", "Print", "ForInStart", "ForInNext",
+            "HackerOsCall", "SourceLine", "Nop"]
+end
+
+pub fn op_all() -> [Op] is
+    return [Op::LoadStr, Op::LoadNum, Op::LoadBool, Op::LoadNil, Op::GetVar, Op::GetVarDyn, Op::SetVar, Op::SetEnv,
+            Op::Add, Op::Sub, Op::Mul, Op::Div, Op::Mod, Op::Neg, Op::CmpEq, Op::CmpNe, Op::CmpLt, Op::CmpLe, Op::CmpGt, Op::CmpGe,
+            Op::ToString, Op::ToNumber, Op::Truthy, Op::Concat, Op::JumpIfFalse, Op::JumpIfTrue, Op::Jump, Op::Return,
+            Op::CallFunc, Op::CallQuick, Op::ExecCmd, Op::ExecCapture, Op::Print, Op::ForInStart, Op::ForInNext,
+            Op::HackerOsCall, Op::SourceLine, Op::Nop]
+end
+
+pub fn op_index(op: Op) -> int is
+    let all: [Op] = op_all()
+    let mut i: int = 0
+    while i < all.len() is
+        if all[i] == op is return i end
+        i += 1
+    end
+    return 0
+end
+
+pub fn op_name(op: Op) -> string is
+    return op_names()[op_index(op)]
+end
+
+pub fn op_from_name(n: string) -> int is
+    let names: [string] = op_names()
+    let mut i: int = 0
+    while i < names.len() is
+        if names[i] == n is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; ── serializacja ─────────────────────────────────────────────────────────────
+fn esc(s: string) -> string is
+    let mut r: string = str::replace_all(s, "\\", "\\\\")
+    r = str::replace_all(r, "\n", "\\n")
+    r = str::replace_all(r, "\t", "\\t")
+    r = str::replace_all(r, "\r", "\\r")
+    return r
+end
+
+fn unesc(s: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 92 && i + 1 < s.len() is
+            let d: int = byte_at(s, i + 1)
+            if d == 110 is out = out + "\n"
+            elsif d == 116 is out = out + "\t"
+            elsif d == 114 is out = out + "\r"
+            else is out = out + str_from_byte(d) end
+            i += 2
+        else is
+            out = out + str_from_byte(c)
+            i += 1
+        end
+    end
+    return out
+end
+
+pub fn module_to_text(m: Module) -> string is
+    let mut out: [string] = []
+    out.push(BC_SHEBANG)
+    out.push(BC_MAGIC + " " + to_string(BC_VERSION))
+    out.push("H gen=" + to_string(m.gen) + " compiled_at=" + to_string(m.compiled_at) + " version=" + esc(m.hl_version))
+    out.push("P " + esc(m.source_path))
+    out.push("R " + to_string(m.main_regs))
+    for s in m.strings is out.push("S " + esc(s)) end
+    for n in m.numbers is out.push("N " + to_string(n)) end
+    for f in m.funcs is out.push("F " + to_string(f.start) + " " + to_string(f.count) + " " + esc(f.name)) end
+    for i in m.insns is
+        let mut line: string = "I " + op_name(i.op) + " " + to_string(i.a) + " " + to_string(i.b) + " " + to_string(i.c) + " " + to_string(i.d)
+        if i.regs.len() > 0 is
+            let mut rs: [string] = []
+            for r in i.regs is rs.push(to_string(r)) end
+            line = line + " " + str::join(rs, ",")
+        end
+        out.push(line)
+    end
+    return str::join(out, "\n") + "\n"
+end
+
+;; zwraca "" jeśli ok, inaczej błąd; moduł wypełniany w `m`
+pub fn module_from_text(text: string, m: Module) -> string is
+    let lines: [string] = str::split(text, "\n")
+    let mut k: int = 0
+    if k < lines.len() && lines[k].starts_with("#!") is k += 1 end
+    if k >= lines.len() || !lines[k].starts_with(BC_MAGIC) is return "Nieprawidłowy magic w .bc (czy to plik .bc?)" end
+    let ver: string = str::trim(str::slice(lines[k], BC_MAGIC.len(), lines[k].len()))
+    if parser_ast::str_to_int_safe(ver) != BC_VERSION is
+        return "Niezgodna wersja .bc: " + ver + " (oczekiwano " + to_string(BC_VERSION) + ")"
+    end
+    k += 1
+    let all: [Op] = op_all()
+    while k < lines.len() is
+        let l: string = lines[k]
+        k += 1
+        if l == "" is continue end
+        let tag: string = str::slice(l, 0, 1)
+        let body: string = str::slice(l, 2, l.len())
+        if tag == "H" is
+            for kv in str::split_whitespace(body) is
+                if kv.starts_with("gen=") is m.gen = parser_ast::str_to_int_safe(str::slice(kv, 4, kv.len())) end
+                if kv.starts_with("compiled_at=") is m.compiled_at = parser_ast::str_to_int_safe(str::slice(kv, 12, kv.len())) end
+                if kv.starts_with("version=") is m.hl_version = unesc(str::slice(kv, 8, kv.len())) end
+            end
+        elsif tag == "P" is m.source_path = unesc(body)
+        elsif tag == "R" is m.main_regs = parser_ast::str_to_int_safe(body)
+        elsif tag == "S" is m.strings.push(unesc(body))
+        elsif tag == "N" is m.numbers.push(conv::str_to_float(body))
+        elsif tag == "F" is
+            let p: [string] = str::splitn(body, " ", 3)
+            if p.len() < 3 is return "Uszkodzony wpis funkcji w .bc" end
+            m.funcs.push(FuncEntry { name: unesc(p[2]), start: parser_ast::str_to_int_safe(p[0]), count: parser_ast::str_to_int_safe(p[1]) })
+        elsif tag == "I" is
+            let p: [string] = str::split(body, " ")
+            if p.len() < 5 is return "Uszkodzona instrukcja w .bc: " + l end
+            let oi: int = op_from_name(p[0])
+            if oi < 0 is return "Nieznany opkod w .bc: " + p[0] end
+            let mut regs: [int] = []
+            if p.len() >= 6 && p[5] != "" is
+                for r in str::split(p[5], ",") is regs.push(parser_ast::str_to_int_safe(r)) end
+            end
+            m.insns.push(Insn { op: all[oi], a: parser_ast::str_to_int_safe(p[1]), b: parser_ast::str_to_int_safe(p[2]), c: parser_ast::str_to_int_safe(p[3]), d: parser_ast::str_to_int_safe(p[4]), regs: regs })
+        end
+    end
+    rebuild_index(m)
+    return ""
+end
