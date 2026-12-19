@@ -1,0 +1,77 @@
+using "2026"
+;; jit_runner — uruchamianie .bc / .hl przez VM + JIT (port jit/src/runner.rs).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> colors" from "colors"
+mod parser_ast
+mod core_sys
+mod core_env
+mod compiler_bytecode
+mod compiler_cache
+mod compiler_lib
+mod jit_runtime
+mod jit_interpreter
+
+pub fn inject_args_vm(vm: jit_interpreter::Vm, args: [string]) is
+    jit_runtime::set_var(vm.st, "argc", jit_runtime::v_num(args.len() + 0.0))
+    let mut i: int = 0
+    while i < args.len() is
+        jit_runtime::set_var(vm.st, "arg" + to_string(i), jit_runtime::v_str(args[i]))
+        i += 1
+    end
+end
+
+;; kod wyjścia; błąd w `err` (przez tablicę 1-elementową)
+pub fn run_module(m: compiler_bytecode::Module, args: [string], err: [string]) -> int is
+    let vm: jit_interpreter::Vm = jit_interpreter::vm_new(m)
+    inject_args_vm(vm, args)
+    let code: int = jit_interpreter::vm_run(vm)
+    if vm.err != "" is err.push(vm.err) end
+    if osenv::get("HL_DEBUG") == "1" is core_sys::eprint(jit_interpreter::jit_summary(vm)) end
+    return code
+end
+
+pub fn run_bc_file(path: string, args: [string], err: [string]) -> int is
+    let m: compiler_bytecode::Module = compiler_bytecode::module_new(path, 2)
+    let e: string = compiler_cache::read_bc_file(path, m)
+    if e != "" is
+        err.push(e)
+        return 1
+    end
+    return run_module(m, args, err)
+end
+
+;; .hl → (cache .bc) → VM
+pub fn run_hl_file(path: string, args: [string], err: [string]) -> int is
+    let src: string = fs::read(path)
+    let c: compiler_lib::CompileRes = compiler_lib::compile_to_cache(src, path)
+    if !c.ok is
+        err.push("compile: " + c.error)
+        return 1
+    end
+    let m: compiler_bytecode::Module = compiler_bytecode::module_new(c.path, 2)
+    let e: string = compiler_cache::read_bc_file(c.path, m)
+    if e != "" is
+        err.push("compile: " + e)
+        return 1
+    end
+    let vm: jit_interpreter::Vm = jit_interpreter::vm_new(m)
+    inject_args_vm(vm, args)
+    jit_runtime::set_var(vm.st, "HL_SCRIPT", jit_runtime::v_str(path))
+    let code: int = jit_interpreter::vm_run(vm)
+    if vm.err != "" is err.push(vm.err) end
+    if osenv::get("HL_DEBUG") == "1" is core_sys::eprint(jit_interpreter::jit_summary(vm)) end
+    return code
+end
+
+pub fn print_cache_stats() is
+    let entries: [[string]] = compiler_cache::cache_list()
+    write(colors::bold(colors::bright_cyan("=== Cache bytecode (.bc) ===")))
+    write("  Katalog: " + compiler_cache::cache_dir())
+    write("  Plików:  " + to_string(entries.len()) + " / " + to_string(compiler_cache::CACHE_MAX_FILES))
+    let mut total: int = 0
+    for e in entries is total += parser_ast::str_to_int_safe(e[1]) end
+    write("  Rozmiar: " + to_string(total) + " B")
+    for e in entries is write("    " + e[0] + "  " + e[1] + " B") end
+end
