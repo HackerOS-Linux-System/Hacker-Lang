@@ -1,0 +1,365 @@
+using "2026"
+;; core_libs — rozwiązywanie importów `# <ns/nazwa>` (port core/src/libs.rs).
+;; Archiwa .hlib obsługuje wyłącznie `core_hlib` (hlib API z bit.io).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> sys" from "sys"
+mod parser_ast
+mod parser_parser
+mod core_env
+mod core_sys
+mod core_exec
+mod core_hlib
+mod core_hk
+mod core_config
+
+pub let MAIN_LIBS_DIR: string = "/usr/lib/HackerOS/Hacker-Lang/main-libs"
+pub let HLIB_SYSTEM_DIR: string = "/usr/lib/HackerOS/Hacker-Lang/hlibs"
+
+pub fn bit_base_dir() -> string is
+    let b: string = osenv::get("BIT_HOME")
+    if b != "" is return b end
+    return core_sys::home() + "/.hackeros/libs"
+end
+
+pub fn bit_current_dir(name: string) -> string is
+    return bit_base_dir() + "/" + name + "/current"
+end
+
+pub fn hl_cache_dir() -> string is
+    return core_sys::home() + "/.hackeros/hacker-lang/cache"
+end
+
+pub fn github_libs_dir() -> string is
+    return core_sys::home() + "/.hl/libs/github"
+end
+
+;; kind: main | bit | github | hlib | auto ; ok=false => nie rozpoznano
+struct ImportSource is
+    pub ok: bool
+    pub kind: string
+    pub name: string
+    pub detail: string
+    pub version: string
+end
+
+fn no_src() -> ImportSource is
+    return ImportSource { ok: false, kind: "", name: "", detail: "", version: "" }
+end
+
+fn name_ok(n: string) -> bool is
+    if n == "" is return false end
+    let mut i: int = 0
+    while i < n.len() is
+        let c: int = byte_at(n, i)
+        let al: bool = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45
+        if !al is return false end
+        i += 1
+    end
+    return true
+end
+
+pub fn parse_import_spec(raw0: string) -> ImportSource is
+    let raw: string = str::trim(raw0)
+    let mut body: string = raw
+    let mut version: string = ""
+    let col: int = core_sys::rfind(raw, 58)
+    if col >= 0 is
+        let after: string = str::slice(raw, col + 1, raw.len())
+        if !after.contains("/") is
+            body = str::slice(raw, 0, col)
+            version = after
+        end
+    end
+    if !body.contains("/") is
+        let n: string = str::trim(body)
+        if name_ok(n) is return ImportSource { ok: true, kind: "auto", name: n, detail: "", version: version } end
+        return no_src()
+    end
+    let slash: int = body.index_of("/")
+    let ns: string = str::slice(body, 0, slash)
+    let rest: string = str::slice(body, slash + 1, body.len())
+    if ns == "main" || ns == "std" || ns == "core" is
+        let s2: int = rest.index_of("/")
+        if s2 >= 0 is
+            return ImportSource { ok: true, kind: "main", name: str::slice(rest, 0, s2), detail: str::slice(rest, s2 + 1, rest.len()), version: version }
+        end
+        return ImportSource { ok: true, kind: "main", name: rest, detail: "", version: version }
+    end
+    if ns == "bit" || ns == "virus" is return ImportSource { ok: true, kind: "bit", name: rest, detail: "", version: version } end
+    if ns == "github" || ns == "community" is return ImportSource { ok: true, kind: "github", name: rest, detail: "", version: version } end
+    if ns == "hlib" is return ImportSource { ok: true, kind: "hlib", name: rest, detail: "", version: version } end
+    return no_src()
+end
+
+;; "" = ok, inaczej komunikat błędu (odpowiednik Err z bail!)
+pub fn resolve_import(lib0: string, detail: string, env: core_env::Env) -> string is
+    let lib: string = str::trim(lib0)
+    if lib.starts_with("<") && lib.ends_with(">") is
+        let src: ImportSource = parse_import_spec(str::slice(lib, 1, lib.len() - 1))
+        if src.ok is return dispatch(src, env) end
+    end
+    let src: ImportSource = parse_import_spec(lib)
+    if src.ok is return dispatch(src, env) end
+    for n in ["net", "fs", "sys", "str", "crypto", "proc"] is
+        if lib == "std/" + n || lib == "main/" + n is return load_main_lib(n, detail, env) end
+    end
+    return "Nieznana biblioteka: '" + lib + "'"
+end
+
+fn dispatch(s: ImportSource, env: core_env::Env) -> string is
+    if s.kind == "main" is return load_main_lib(s.name, s.detail, env) end
+    if s.kind == "bit" is return load_bit_lib(s.name, env) end
+    if s.kind == "github" is return load_github_lib(s.name, s.version, env) end
+    if s.kind == "hlib" is return load_hlib(s.name, s.version, env) end
+    return load_auto_lib(s.name, s.version, env)
+end
+
+fn exec_file(path: string, env: core_env::Env) -> string is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(path))
+    if p.err != "" is return p.err end
+    let r: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, env)
+    return r.fatal
+end
+
+fn load_main_lib(lib: string, detail: string, env: core_env::Env) -> string is
+    let hl_file: string = MAIN_LIBS_DIR + "/" + lib + ".hl"
+    let dir_file: string = MAIN_LIBS_DIR + "/" + lib + "/lib.hl"
+    let mut f: string = ""
+    if fs::exists(hl_file) is f = hl_file
+    elsif fs::exists(dir_file) is f = dir_file end
+    if f != "" is
+        let e: string = exec_file(f, env)
+        if e != "" is return e end
+        core_sys::eprint("\x1b[36m[hl main]\x1b[0m Zaladowano main/" + lib)
+        return ""
+    end
+    return load_builtin(lib, env)
+end
+
+fn setv(env: core_env::Env, k: string, v: string) is
+    core_env::set_var(env, k, core_env::Value::VStr(v))
+end
+
+fn load_builtin(lib: string, env: core_env::Env) -> string is
+    if lib == "net" is
+        setv(env, "NET_LOCALHOST", "127.0.0.1")
+        setv(env, "NET_BROADCAST", "255.255.255.255")
+    elsif lib == "fs" is
+        setv(env, "FS_HOME", core_sys::home())
+        setv(env, "FS_TMP", "/tmp")
+        setv(env, "FS_ETC", "/etc")
+        setv(env, "FS_VAR_LOG", "/var/log")
+    elsif lib == "sys" is
+        setv(env, "SYS_ARCH", sys::machine())
+        setv(env, "SYS_HOSTNAME", str::trim(fs::read("/etc/hostname")))
+    elsif lib == "str" is
+        setv(env, "STR_NEWLINE", "\n")
+        setv(env, "STR_TAB", "\t")
+    elsif lib == "crypto" is
+        setv(env, "CRYPTO_SHA256_CMD", "sha256sum")
+        setv(env, "CRYPTO_MD5_CMD", "md5sum")
+    elsif lib == "proc" is
+        core_env::set_var(env, "PROC_SELF_PID", core_env::Value::VNum(sys::get_pid() + 0.0))
+    elsif lib == "colors" is
+        setv(env, "COLOR_RED", "\x1b[31m")
+        setv(env, "COLOR_GREEN", "\x1b[32m")
+        setv(env, "COLOR_YELLOW", "\x1b[33m")
+        setv(env, "COLOR_CYAN", "\x1b[36m")
+        setv(env, "COLOR_RESET", "\x1b[0m")
+        setv(env, "COLOR_BOLD", "\x1b[1m")
+    elsif lib == "cli" is
+        setv(env, "CLI_PROG_NAME", "hl")
+    elsif lib == "progress-bar" is
+        core_env::set_var(env, "PROGRESS_BAR_LOADED", core_env::Value::VBool(true))
+    elsif lib == "json" is
+        core_env::set_var(env, "JSON_LOADED", core_env::Value::VBool(true))
+    elsif lib == "hk-parser" is
+        core_env::set_var(env, "HK_PARSER_LOADED", core_env::Value::VBool(true))
+        setv(env, "HK_PARSER_VERSION", "gen 1")
+    elsif lib == "hacker" is
+        core_env::set_var(env, "HACKER_PARSER_LOADED", core_env::Value::VBool(true))
+        setv(env, "HACKER_PARSER_VERSION", "gen 1")
+    else is
+        return "Biblioteka main/" + lib + " nie znaleziona w " + MAIN_LIBS_DIR + " i brak wbudowanego fallbacku"
+    end
+    core_sys::eprint("\x1b[36m[hl main]\x1b[0m Zaladowano main/" + lib + " (builtin fallback)")
+    return ""
+end
+
+fn prefix_of(name: string) -> string is
+    return str::replace_all(str::to_upper(name), "-", "_")
+end
+
+fn load_bit_lib(name: string, env: core_env::Env) -> string is
+    let cur: string = bit_current_dir(name)
+    if !fs::exists(cur) is
+        return "Biblioteka bit '" + name + "' nie jest zainstalowana.\n\nAby zainstalować:\n\x1b[32m  bit install " + name + "\x1b[0m\n\nJeśli pakiet nie istnieje w repozytorium:\n\x1b[32m  bit search " + name + "\x1b[0m"
+    end
+    let pre: string = prefix_of(name)
+    for c in [cur + "/lib.hl", cur + "/" + name + ".hl", cur + "/main.hl", cur + "/mod.hl"] is
+        if fs::exists(c) is
+            let e: string = exec_file(c, env)
+            if e != "" is return e end
+            core_sys::eprint("\x1b[35m[hl bit]\x1b[0m Zaladowano bit/" + name)
+            core_env::set_var(env, "BIT_" + pre + "_LOADED", core_env::Value::VBool(true))
+            setv(env, "BIT_" + pre + "_PATH", cur)
+            return ""
+        end
+    end
+    let so: string = cur + "/" + name + ".so"
+    if fs::exists(so) is
+        core_env::set_var(env, "BIT_" + pre + "_LOADED", core_env::Value::VBool(true))
+        setv(env, "BIT_" + pre + "_PATH", so)
+        core_sys::eprint("\x1b[35m[hl bit]\x1b[0m Zaladowano bit/" + name + " (.so)")
+        return ""
+    end
+    return "Biblioteka bit '" + name + "' zainstalowana w " + cur + " ale brak pliku lib.hl/" + name + ".hl/main.hl/" + name + ".so\nSpróbuj: bit upgrade " + name
+end
+
+;; ── hlib (przez hlib API) ────────────────────────────────────────────────────
+fn trusted_key() -> string is
+    let keys: string = osenv::get("HL_HLIB_TRUSTED_KEYS")
+    if keys == "" is return "" end
+    return str::trim(str::split(keys, ",")[0])
+end
+
+fn host_arch() -> string is
+    return sys::machine() + "-unknown-linux-gnu"
+end
+
+fn find_hlib(name: string, version: string) -> string is
+    return core_hlib::find_path(name, version, fs::cwd())
+end
+
+fn hlib_not_found(name: string) -> string is
+    let mut tried: string = ""
+    for d in core_hlib::search_dirs(name, fs::cwd()) is tried = tried + "  " + d + "/" + name + "[-<wersja>].hlib\n" end
+    return "Biblioteka hlib '" + name + "' nie znaleziona. Sprawdzono:\n" + tried + "\nZbuduj ja: hl hlib build <plik.hl> -o hlibs/" + name + ".hlib\nalbo umiesc gotowe archiwum w jednym z powyzszych katalogow."
+end
+
+fn load_hlib(name: string, version: string, env: core_env::Env) -> string is
+    let path: string = find_hlib(name, version)
+    if path == "" is return hlib_not_found(name) end
+    return load_hlib_from_path(name, path, env)
+end
+
+fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string is
+    let l: core_hlib::Loaded = core_hlib::open_verified(path, trusted_key())
+    if !l.ok is return ".hlib '" + name + "' nie przeszedl weryfikacji (" + path + "): " + l.error end
+    if osenv::get("HL_HLIB_REQUIRE_SIGNED") == "1" && !l.trusted is
+        return ".hlib '" + name + "' nie jest podpisany zaufanym kluczem (HL_HLIB_REQUIRE_SIGNED=1)"
+    end
+    let pre: string = prefix_of(name)
+    ;; artefakt `ast` (dla Hacker Lang: źródło .hl) — pierwszy pasujący wpis ast/*
+    for e in l.paths is
+        if e.starts_with("ast/") is
+            let src: string = core_hlib::entry_text(path, e)
+            if src != "" is
+                let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(src)
+                if p.err != "" is return ".hlib '" + name + "': nie mozna sparsowac artefaktu ast: " + p.err end
+                let r: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, env)
+                if r.fatal != "" is return r.fatal end
+                core_env::set_var(env, "HLIB_" + pre + "_LOADED", core_env::Value::VBool(true))
+                setv(env, "HLIB_" + pre + "_PATH", path)
+                core_sys::eprint("\x1b[33m[hl hlib]\x1b[0m Zaladowano hlib/" + name)
+                return ""
+            end
+        end
+    end
+    ;; biblioteka współdzielona dla hosta
+    let triple: string = host_arch()
+    for e in l.paths is
+        if e.contains("/" + triple + "/") && e.ends_with(".so") is
+            let cache: string = hl_cache_dir() + "/hlib/" + name + "-" + str::slice(core_hlib::sha256_of_file(path), 0, 16)
+            core_sys::mkdir_p(cache)
+            let err: string = core_hlib::extract_entry(path, e, cache)
+            if err != "" is return ".hlib '" + name + "': nie mozna wypakowac .so: " + err end
+            let out: string = cache + "/" + core_sys::basename(e)
+            core_env::set_var(env, "HLIB_" + pre + "_LOADED", core_env::Value::VBool(true))
+            setv(env, "HLIB_" + pre + "_PATH", out)
+            core_sys::eprint("\x1b[33m[hl hlib]\x1b[0m Zaladowano hlib/" + name + " (.so: " + out + ")")
+            return ""
+        end
+    end
+    return ".hlib '" + name + "' nie ma uzywalnego artefaktu `ast` ani .so dla " + triple + "."
+end
+
+fn load_auto_lib(name: string, version: string, env: core_env::Env) -> string is
+    let p: string = find_hlib(name, version)
+    if p != "" is return load_hlib_from_path(name, p, env) end
+    if fs::exists(bit_current_dir(name)) is return load_bit_lib(name, env) end
+    return "Nie mozna rozwiazac `# <" + name + ">`: brak .hlib i brak zainstalowanej biblioteki bit.\n\njako hlib:\n" + hlib_not_found(name) + "\n\njako bit: " + bit_current_dir(name) + " (nie istnieje)\n\nZainstaluj: bit install " + name
+end
+
+fn load_github_lib(path: string, version: string, env: core_env::Env) -> string is
+    let dir: string = github_libs_dir() + "/" + str::replace_all(path, "/", "__")
+    if !fs::exists(dir) is
+        if !core_sys::is_installed("git") is return "git nie jest zainstalowany" end
+        core_sys::mkdir_p(dir)
+        let mut cmd: string = "git clone --depth=1"
+        if version != "" is cmd = cmd + " --branch " + core_sys::sq(version) end
+        cmd = cmd + " " + core_sys::sq("https://github.com/" + path + ".git") + " " + core_sys::sq(dir)
+        if core_sys::run_tty(cmd) != 0 is return "Nie mozna pobrac github: " + path end
+    end
+    for c in ["lib.hl", "mod.hl", "main.hl"] is
+        if fs::exists(dir + "/" + c) is return exec_file(dir + "/" + c, env) end
+    end
+    return "Brak pliku wejsciowego dla '" + path + "' w " + dir
+end
+
+;; ── komendy `hl lib ...` ─────────────────────────────────────────────────────
+pub fn cmd_lib_list() is
+    write("\x1b[1;96m=== Biblioteki standardowe (main) ===\x1b[0m")
+    write("  Katalog: " + MAIN_LIBS_DIR)
+    write("")
+    let libs: [[string]] = [
+        ["main/net", "Siec: IP, gateway, iface, porty"], ["main/fs", "System plikow: FS_HOME, FS_TMP..."],
+        ["main/sys", "OS, kernel, CPU, RAM"], ["main/str", "Stale stringowe"],
+        ["main/crypto", "sha256, md5, gpg"], ["main/proc", "PID, PPID"],
+        ["main/colors", "Kolory ANSI"], ["main/cli", "CLI: argumenty, nazwa programu"],
+        ["main/progress-bar", "Pasek postepu"], ["main/json", "Parser JSON"],
+        ["main/hk-parser", "Parser plikow .hk (HackerOS Config)"], ["main/hacker", "Parser plikow .hacker (v1/v2/v3)"]
+    ]
+    for l in libs is write("  \x1b[92m# <" + l[0] + ">\x1b[0m \x1b[90m" + l[1] + "\x1b[0m") end
+    write("")
+    write("\x1b[1;95m=== Biblioteki bit ===\x1b[0m")
+    write("  Instalacja: \x1b[96mbit install <nazwa>   (lub: bit add <nazwa>)\x1b[0m")
+    write("  Lokalizacja: $BIT_HOME/<n>/current/  (domyslnie ~/.hackeros/libs/<n>/current/)")
+    write("  Biblioteki hlib: \x1b[96m# <hlib/nazwa>\x1b[0m  (hlib API — hlibs/, ~/.hackeros/Hacker-Lang/hlibs, " + HLIB_SYSTEM_DIR + ")")
+end
+
+pub fn cmd_lib_install(repo: string) is
+    let dir: string = github_libs_dir() + "/" + str::replace_all(repo, "/", "__")
+    if fs::exists(dir) is
+        write("\x1b[32m✓\x1b[0m '" + repo + "' juz zainstalowana.")
+        return
+    end
+    core_sys::mkdir_p(core_sys::dirname(dir))
+    if core_sys::run_tty("git clone --depth=1 " + core_sys::sq("https://github.com/" + repo + ".git") + " " + core_sys::sq(dir)) == 0 is
+        write("\x1b[32m✓\x1b[0m Zainstalowano: " + repo)
+    else is
+        core_sys::eprint("\x1b[31m✗\x1b[0m Blad instalacji: " + repo)
+    end
+end
+
+pub fn cmd_lib_remove(name: string) is
+    let dir: string = github_libs_dir() + "/" + str::replace_all(name, "/", "__")
+    if fs::exists(dir) is
+        fs::rmdir_all(dir)
+        write("\x1b[32m✓\x1b[0m Usunieto: " + name)
+    else is
+        core_sys::eprint("\x1b[31m✗\x1b[0m Nie znaleziono: " + name)
+    end
+end
+
+pub fn cmd_clean_cache() is
+    let c: string = hl_cache_dir()
+    if fs::exists(c) is
+        fs::rmdir_all(c)
+        write("\x1b[32m✓\x1b[0m Cache wyczyszczony.")
+    else is
+        write("\x1b[90mCache jest pusty.\x1b[0m")
+    end
+end
