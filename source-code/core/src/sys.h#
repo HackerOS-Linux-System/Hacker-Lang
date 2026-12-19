@@ -1,0 +1,133 @@
+using "2026"
+;; core_sys — cienka warstwa systemowa: uruchamianie procesów ze statusem wyjścia (libc
+;; `system`), przechwytywanie stdout, quoting dla powłoki, ścieżki HackerOS.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> process" from "proc"
+use "std -> os" from "os"
+
+extern static [c] is
+    fn system(cmd: string) -> int
+end
+
+struct Run is
+    pub code: int
+    pub out: string
+end
+
+pub fn sq(s: string) -> string is
+    return "'" + str::replace_all(s, "'", "'\\''") + "'"
+end
+
+;; status z `system()` -> kod wyjścia procesu (128+sygnał przy zabiciu sygnałem)
+pub fn exit_code_of(rc: int) -> int is
+    if rc == -1 is return 1 end
+    let sig: int = rc % 128
+    if sig != 0 && rc < 256 is return 128 + sig end
+    return (rc / 256) % 256
+end
+
+;; uruchom z odziedziczonym stdout/stderr, stdin=/dev/null
+pub fn run_inherit(cmd: string) -> int is
+    return exit_code_of(system(cmd + " < /dev/null"))
+end
+
+;; uruchom z odziedziczonym stdin (np. skrypty interaktywne)
+pub fn run_tty(cmd: string) -> int is
+    return exit_code_of(system(cmd))
+end
+
+pub fn run_capture(cmd: string) -> Run is
+    let tmp: string = fs::temp_file("hl_cap_")
+    let rc: int = system("( " + cmd + " ) < /dev/null > " + sq(tmp))
+    let mut out: string = ""
+    if fs::exists(tmp) is
+        out = fs::read(tmp)
+        fs::remove(tmp)
+    end
+    return Run { code: exit_code_of(rc), out: out }
+end
+
+pub fn which(name: string) -> string is
+    if name == "" is return "" end
+    return proc::which(name)
+end
+
+pub fn is_installed(name: string) -> bool is
+    return which(name) != ""
+end
+
+pub fn home() -> string is
+    let h: string = osenv::get("HOME")
+    if h == "" is return "/tmp" end
+    return h
+end
+
+pub fn mkdir_p(path: string) is
+    system("mkdir -p " + sq(path))
+end
+
+pub fn eprint(msg: string) is
+    system("printf '%s\\n' " + sq(msg) + " 1>&2")
+end
+
+pub fn trim_nl(s: string) -> string is
+    let mut t: string = s
+    while t.ends_with("\n") || t.ends_with("\r") is t = str::slice(t, 0, t.len() - 1) end
+    return t
+end
+
+pub fn basename(p: string) -> string is
+    let mut t: string = p
+    while t.len() > 1 && t.ends_with("/") is t = str::slice(t, 0, t.len() - 1) end
+    let i: int = rfind(t, 47)
+    if i < 0 is return t end
+    return str::slice(t, i + 1, t.len())
+end
+
+pub fn dirname(p: string) -> string is
+    let i: int = rfind(p, 47)
+    if i < 0 is return "." end
+    if i == 0 is return "/" end
+    return str::slice(p, 0, i)
+end
+
+pub fn rfind(s: string, b: int) -> int is
+    let mut i: int = s.len() - 1
+    while i >= 0 is
+        if byte_at(s, i) == b is return i end
+        i -= 1
+    end
+    return -1
+end
+
+pub fn path_join(a: string, b: string) -> string is
+    if a == "" is return b end
+    if a.ends_with("/") is return a + b end
+    return a + "/" + b
+end
+
+;; cały stdin procesu jako tekst (przez `cat`, bo fs::read nie czyta potoków)
+pub fn read_stdin() -> string is
+    let tmp: string = fs::temp_file("hl_in_")
+    system("cat > " + sq(tmp))
+    let s: string = fs::read(tmp)
+    fs::remove(tmp)
+    return s
+end
+
+;; sortowanie leksykograficzne (insertion sort — listy w builtinach są małe)
+pub fn sort_strings(xs: [string]) -> [string] is
+    let mut out: [string] = []
+    for x in xs is
+        let mut i: int = out.len()
+        out.push(x)
+        while i > 0 && out[i - 1] > x is
+            out[i] = out[i - 1]
+            i -= 1
+        end
+        out[i] = x
+    end
+    return out
+end
