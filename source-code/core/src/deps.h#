@@ -1,0 +1,48 @@
+using "2026"
+;; core_deps — zależności narzędzi `// curl` (port core/src/deps.rs).
+use "std -> strings" from "str"
+mod core_sys
+
+;; status: "already" | "installed" | "missing" | "failed"
+struct DepResult is
+    pub status: string
+    pub name: string
+end
+
+pub fn dep_available(r: DepResult) -> bool is
+    return r.status != "failed"
+end
+
+fn install_package(pkg: string) -> bool is
+    if core_sys::is_installed("apt-get") is
+        core_sys::eprint("[hl dep] Installing '" + pkg + "' via apt-get...")
+        if core_sys::run_tty("sudo apt-get -y install " + core_sys::sq(pkg)) == 0 is return true end
+    end
+    if core_sys::is_installed("lpm") is
+        if core_sys::run_tty("sudo lpm install " + core_sys::sq(pkg)) == 0 is return true end
+    end
+    core_sys::eprint("[hl dep] Could not install '" + pkg + "'")
+    return false
+end
+
+pub fn resolve_dependency(bin_name: string, apt_package: string, auto_install: bool) -> DepResult is
+    let bin: string = str::trim(bin_name)
+    if core_sys::is_installed(bin) is return DepResult { status: "already", name: bin } end
+    let mut pkg: string = apt_package
+    if pkg == "" is pkg = bin end
+    if !auto_install is
+        core_sys::eprint("\x1b[33m[hl dep]\x1b[0m brak '" + bin + "'  (pakiet: " + pkg + ")  →  apt install " + pkg)
+        return DepResult { status: "missing", name: bin }
+    end
+    core_sys::eprint("\x1b[33m[hl dep]\x1b[0m '" + bin + "' nie znalezione — instaluję: apt install " + pkg + "...")
+    if install_package(pkg) is
+        if core_sys::is_installed(bin) is
+            core_sys::eprint("\x1b[32m[hl dep]\x1b[0m '" + bin + "' zainstalowane.")
+        else is
+            core_sys::eprint("\x1b[33m[hl dep]\x1b[0m pakiet '" + pkg + "' zainstalowany, ale binarka '" + bin + "' nadal nie widoczna.")
+        end
+        return DepResult { status: "installed", name: bin }
+    end
+    core_sys::eprint("\x1b[31m[hl dep]\x1b[0m nie udało się zainstalować '" + pkg + "'.")
+    return DepResult { status: "failed", name: bin }
+end
