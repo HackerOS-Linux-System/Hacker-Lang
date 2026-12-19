@@ -1,0 +1,503 @@
+using "2026"
+;; parser_parser — parser rekurencyjno-zstępujący (port parser/parser.rs + features.rs).
+use "std -> strings" from "str"
+use "std -> conv" from "conv"
+mod parser_ast
+mod parser_lexer
+mod parser_gen
+
+struct Ps is
+    pub toks: [parser_lexer::Token]
+    pub pos: int
+    pub arenas: [string]
+    pub err: string
+    pub err_pos: int
+end
+
+struct NodeRes is
+    pub has: bool
+    pub node: parser_ast::Node
+end
+
+struct ParseOut is
+    pub nodes: [parser_ast::Node]
+    pub gen: parser_gen::Gen
+    pub shebang: parser_gen::ShebangInfo
+    pub err: string
+    pub line: int
+    pub col: int
+end
+
+fn eof_tok() -> parser_lexer::Token is
+    return parser_lexer::Token { kind: parser_lexer::TokKind::TEof, a: "", b: "", c: "", has: false, num: 0 }
+end
+
+fn peek(p: Ps) -> parser_lexer::Token is
+    if p.pos >= p.toks.len() is return eof_tok() end
+    return p.toks[p.pos]
+end
+
+fn peek_kind(p: Ps) -> parser_lexer::TokKind is
+    return peek(p).kind
+end
+
+fn advance(p: Ps) -> parser_lexer::Token is
+    let t: parser_lexer::Token = peek(p)
+    p.pos += 1
+    return t
+end
+
+fn is_k(p: Ps, k: parser_lexer::TokKind) -> bool is
+    return peek_kind(p) == k
+end
+
+fn skip_newlines(p: Ps) is
+    while is_k(p, parser_lexer::TokKind::TNewline) is p.pos += 1 end
+end
+
+fn fail(p: Ps, msg: string) is
+    if p.err == "" is
+        p.err = msg
+        p.err_pos = p.pos
+    end
+end
+
+fn none() -> NodeRes is
+    return NodeRes { has: false, node: parser_ast::Node::Block([]) }
+end
+
+fn some(n: parser_ast::Node) -> NodeRes is
+    return NodeRes { has: true, node: n }
+end
+
+fn strip_quotes(s: string) -> string is
+    let mut t: string = s
+    while t.starts_with("\"") is t = str::slice(t, 1, t.len()) end
+    while t.ends_with("\"") is t = str::slice(t, 0, t.len() - 1) end
+    return t
+end
+
+pub fn parse_var_value(value0: string, typ: string) -> parser_ast::VarValue is
+    let value: string = str::trim(value0)
+    if typ == "int" && parser_ast::is_int_str(value) is return parser_ast::VarValue::VInt(parser_ast::str_to_int_safe(value)) end
+    if typ == "float" && parser_ast::is_float_str(value) is return parser_ast::VarValue::VFloat(conv::str_to_float(value)) end
+    if typ == "bool" is
+        if value == "true" is return parser_ast::VarValue::VBool(true) end
+        if value == "false" is return parser_ast::VarValue::VBool(false) end
+    end
+    if typ == "str" || typ == "string" is return parser_ast::VarValue::VString(strip_quotes(value)) end
+    if value.starts_with("\"") && value.ends_with("\"") && value.len() >= 2 is
+        let inner: string = str::slice(value, 1, value.len() - 1)
+        let parts: [parser_ast::StringPart] = parser_ast::parse_string_parts(inner)
+        if parser_ast::parts_has_vars(parts) is return parser_ast::VarValue::VInterpolated(parts) end
+        return parser_ast::VarValue::VString(inner)
+    end
+    if value.starts_with("$(") && value.ends_with(")") is
+        return parser_ast::VarValue::VArithmetic(str::trim(str::slice(value, 2, value.len() - 1)))
+    end
+    if parser_ast::is_int_str(value) is return parser_ast::VarValue::VInt(parser_ast::str_to_int_safe(value)) end
+    if parser_ast::is_float_str(value) is return parser_ast::VarValue::VNumber(conv::str_to_float(value)) end
+    if value == "true" is return parser_ast::VarValue::VBool(true) end
+    if value == "false" is return parser_ast::VarValue::VBool(false) end
+    let parts: [parser_ast::StringPart] = parser_ast::parse_string_parts(value)
+    if parser_ast::parts_has_vars(parts) is return parser_ast::VarValue::VInterpolated(parts) end
+    return parser_ast::VarValue::VString(value)
+end
+
+fn parse_export_list(p: Ps) -> [[parser_ast::StringPart]] is
+    let mut items: [[parser_ast::StringPart]] = []
+    while true is
+        skip_newlines(p)
+        let k: parser_lexer::TokKind = peek_kind(p)
+        if k == parser_lexer::TokKind::TExportListEnd is
+            p.pos += 1
+            break
+        elsif k == parser_lexer::TokKind::TExportListItem is
+            let t: parser_lexer::Token = advance(p)
+            items.push(parser_ast::parse_string_parts(t.a))
+        elsif k == parser_lexer::TokKind::TEof is
+            fail(p, "Brakujące ']' — lista eksportu nie jest zamknięta")
+            break
+        else is
+            p.pos += 1
+        end
+    end
+    return items
+end
+
+fn parse_switch_arms(p: Ps) -> [parser_ast::MatchArm] is
+    let mut arms: [parser_ast::MatchArm] = []
+    while p.err == "" is
+        skip_newlines(p)
+        let k: parser_lexer::TokKind = peek_kind(p)
+        if k == parser_lexer::TokKind::TDone is
+            p.pos += 1
+            break
+        elsif k == parser_lexer::TokKind::TEof is
+            fail(p, "Brakujące 'done' — blok nie jest zamknięty")
+            break
+        elsif k == parser_lexer::TokKind::TSwitchArm is
+            let t: parser_lexer::Token = advance(p)
+            let mut body: [parser_ast::Node] = []
+            while p.err == "" is
+                skip_newlines(p)
+                let k2: parser_lexer::TokKind = peek_kind(p)
+                if k2 == parser_lexer::TokKind::TSwitchArm || k2 == parser_lexer::TokKind::TDone || k2 == parser_lexer::TokKind::TEof is break end
+                let r: NodeRes = parse_node(p)
+                if r.has is body.push(r.node) end
+            end
+            arms.push(parser_ast::MatchArm { pattern: t.a, body: body })
+        else is
+            p.pos += 1
+        end
+    end
+    return arms
+end
+
+fn parse_block(p: Ps) -> [parser_ast::Node] is
+    let mut nodes: [parser_ast::Node] = []
+    while p.err == "" is
+        skip_newlines(p)
+        let k: parser_lexer::TokKind = peek_kind(p)
+        if k == parser_lexer::TokKind::TDone is
+            p.pos += 1
+            break
+        elsif k == parser_lexer::TokKind::TEof is
+            fail(p, "Brakujące 'done' — blok nie jest zamknięty")
+            break
+        else is
+            let r: NodeRes = parse_node(p)
+            if r.has is nodes.push(r.node) end
+        end
+    end
+    return nodes
+end
+
+fn cmd_node(t: parser_lexer::Token, mode: parser_ast::CommandMode, interp: bool) -> NodeRes is
+    return some(parser_ast::Node::Command(t.a, mode, interp))
+end
+
+fn pipe_mode(s: string) -> parser_ast::CommandMode is
+    if s == "Sudo" is return parser_ast::CommandMode::Sudo end
+    if s == "WithVars" is return parser_ast::CommandMode::WithVars end
+    if s == "WithVarsSudo" is return parser_ast::CommandMode::WithVarsSudo end
+    if s == "WithVarsIsolated" is return parser_ast::CommandMode::WithVarsIsolated end
+    return parser_ast::CommandMode::Plain
+end
+
+fn parse_node(p: Ps) -> NodeRes is
+    skip_newlines(p)
+    let t: parser_lexer::Token = peek(p)
+    let k: parser_lexer::TokKind = t.kind
+    if k == parser_lexer::TokKind::TEof || k == parser_lexer::TokKind::TDone is return none() end
+    if k == parser_lexer::TokKind::TNewline is
+        p.pos += 1
+        return none()
+    end
+    if k == parser_lexer::TokKind::TCommentLine is
+        p.pos += 1
+        return some(parser_ast::Node::LineComment(t.a))
+    end
+    if k == parser_lexer::TokKind::TCommentDoc is
+        p.pos += 1
+        return some(parser_ast::Node::DocComment(t.a))
+    end
+    if k == parser_lexer::TokKind::TCommentBlock is
+        p.pos += 1
+        return some(parser_ast::Node::BlockComment(t.a))
+    end
+    if k == parser_lexer::TokKind::TUsing is
+        p.pos += 1
+        return some(parser_ast::Node::LineComment("gen-decl: " + t.a))
+    end
+    if k == parser_lexer::TokKind::TPrint is
+        p.pos += 1
+        return some(parser_ast::Node::Print(parser_ast::parse_string_parts(t.a)))
+    end
+    if k == parser_lexer::TokKind::TBackground is
+        p.pos += 1
+        return some(parser_ast::Node::Background(t.a))
+    end
+    if k == parser_lexer::TokKind::THshCmd is
+        p.pos += 1
+        return some(parser_ast::Node::HshCommand(t.a))
+    end
+    if k == parser_lexer::TokKind::TQuickCall is
+        p.pos += 1
+        let args: [parser_ast::StringPart] = parser_ast::parse_string_parts(t.b)
+        if p.arenas.contains(t.a) is return some(parser_ast::Node::ArenaFuncCall(t.a, args)) end
+        return some(parser_ast::Node::QuickCall(t.a, args))
+    end
+    if k == parser_lexer::TokKind::TQuickPipeToVar is
+        p.pos += 1
+        return some(parser_ast::Node::QuickPipeToVar(t.a, parser_ast::parse_string_parts(t.b), t.c))
+    end
+    if k == parser_lexer::TokKind::TArenaFuncDef is
+        p.pos += 1
+        p.arenas.push(t.a)
+        let size: parser_ast::ArenaSize = parser_ast::arena_parse(t.b)
+        return some(parser_ast::Node::ArenaFuncDef(t.a, size, parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TRepeatN is
+        p.pos += 1
+        skip_newlines(p)
+        let r: NodeRes = parse_node(p)
+        let mut body: [parser_ast::Node] = []
+        if r.has is body.push(r.node) end
+        return some(parser_ast::Node::RepeatN(t.num, body))
+    end
+    if k == parser_lexer::TokKind::TFileImport is
+        p.pos += 1
+        return some(parser_ast::Node::FileImport(t.a, t.b))
+    end
+    if k == parser_lexer::TokKind::TDirImport is
+        p.pos += 1
+        return some(parser_ast::Node::DirImport(t.a))
+    end
+    if k == parser_lexer::TokKind::TGoroutineStart is
+        p.pos += 1
+        return some(parser_ast::Node::Goroutine(t.a, parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TChannelDecl is
+        p.pos += 1
+        return some(parser_ast::Node::Channel(t.a))
+    end
+    if k == parser_lexer::TokKind::TChannelOp is
+        p.pos += 1
+        return some(parser_ast::Node::ChannelOp(t.a))
+    end
+    if k == parser_lexer::TokKind::TForIn is
+        p.pos += 1
+        return some(parser_ast::Node::ForIn(t.a, parser_ast::parse_string_parts(t.b), parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TWhileStart is
+        p.pos += 1
+        return some(parser_ast::Node::WhileLoop(parser_ast::parse_string_parts(t.a), parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TSwitchStart is
+        p.pos += 1
+        return some(parser_ast::Node::MatchExpr(parser_ast::parse_string_parts(t.a), parse_switch_arms(p)))
+    end
+    if k == parser_lexer::TokKind::TArithmetic is
+        p.pos += 1
+        return some(parser_ast::Node::Arithmetic(t.a, t.b))
+    end
+    if k == parser_lexer::TokKind::TCmdPipeToVar is
+        p.pos += 1
+        if t.b == "Builtin" is return some(parser_ast::Node::BuiltinPipeToVar(t.a, t.c)) end
+        return some(parser_ast::Node::PipeToVar(t.a, pipe_mode(t.b), t.c))
+    end
+    if k == parser_lexer::TokKind::THackerOsApi is
+        let why: string = parser_ast::tool_removed_reason(t.a)
+        if why != "" is
+            fail(p, "Nieoczekiwany token na pozycji " + to_string(p.pos) + ": `|| " + t.a + "` — " + why)
+            p.pos += 1
+            return none()
+        end
+        p.pos += 1
+        return some(parser_ast::Node::HackerOsApi(parser_ast::tool_from_str(t.a), parser_ast::parse_string_parts(t.b)))
+    end
+    if k == parser_lexer::TokKind::TBuiltinCmd is
+        p.pos += 1
+        return some(parser_ast::Node::BuiltinCmd(t.a))
+    end
+    if k == parser_lexer::TokKind::TCmd is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::Plain, false)
+    end
+    if k == parser_lexer::TokKind::TCmdSudo is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::Sudo, false)
+    end
+    if k == parser_lexer::TokKind::TCmdIsolated is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::Isolated, false)
+    end
+    if k == parser_lexer::TokKind::TCmdIsolatedSudo is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::IsolatedSudo, false)
+    end
+    if k == parser_lexer::TokKind::TCmdWithVars is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::WithVars, true)
+    end
+    if k == parser_lexer::TokKind::TCmdWithVarsSudo is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::WithVarsSudo, true)
+    end
+    if k == parser_lexer::TokKind::TCmdWithVarsIsolated is
+        p.pos += 1
+        return cmd_node(t, parser_ast::CommandMode::WithVarsIsolated, true)
+    end
+    if k == parser_lexer::TokKind::TVarDecl is
+        p.pos += 1
+        return some(parser_ast::Node::VarDecl(t.a, parser_ast::vartype_from_str(t.b), parse_var_value(t.c, t.b)))
+    end
+    if k == parser_lexer::TokKind::TVarRef is
+        p.pos += 1
+        return some(parser_ast::Node::VarRef(t.a))
+    end
+    if k == parser_lexer::TokKind::TExportSingle is
+        p.pos += 1
+        return some(parser_ast::Node::Export(t.a, parser_ast::ExportValue::ExpSingle(parser_ast::parse_string_parts(t.b))))
+    end
+    if k == parser_lexer::TokKind::TExportListStart is
+        p.pos += 1
+        return some(parser_ast::Node::Export(t.a, parser_ast::ExportValue::ExpList(parse_export_list(p))))
+    end
+    if k == parser_lexer::TokKind::TExportListItem || k == parser_lexer::TokKind::TExportListEnd is
+        p.pos += 1
+        return none()
+    end
+    if k == parser_lexer::TokKind::TDependency is
+        p.pos += 1
+        return some(parser_ast::Node::Dependency(t.a, t.b))
+    end
+    if k == parser_lexer::TokKind::TImport is
+        p.pos += 1
+        return some(parser_ast::Node::Import(t.a, t.b))
+    end
+    if k == parser_lexer::TokKind::TFuncDef is
+        p.pos += 1
+        return some(parser_ast::Node::FuncDef(t.a, parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TFuncCall is
+        p.pos += 1
+        return some(parser_ast::Node::FuncCall(t.a))
+    end
+    if k == parser_lexer::TokKind::TIfOk is
+        p.pos += 1
+        return some(parser_ast::Node::Conditional(parser_ast::ConditionKind::CondOk, parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TIfErr is
+        p.pos += 1
+        return some(parser_ast::Node::Conditional(parser_ast::ConditionKind::CondErr, parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TExternStart is
+        p.pos += 1
+        return some(parser_ast::Node::ExternDef(t.a, parser_gen::runtime_from_str(t.b), parse_block(p)))
+    end
+    if k == parser_lexer::TokKind::TSwitchArm || k == parser_lexer::TokKind::TBool || k == parser_lexer::TokKind::TNumber || k == parser_lexer::TokKind::TIdent || k == parser_lexer::TokKind::TStringLit is
+        p.pos += 1
+        return none()
+    end
+    fail(p, "Nieoczekiwany token na pozycji " + to_string(p.pos))
+    p.pos += 1
+    return none()
+end
+
+fn gen1_violation(n: parser_ast::Node) -> string is
+    match n is
+        parser_ast::Node::PipeToVar(_, _, _) => return "PipeToVar (|>) wymaga gen 2"
+        parser_ast::Node::BuiltinCmd(_) => return "/> (wbudowane coreutils) wymaga gen 2"
+        parser_ast::Node::BuiltinPipeToVar(_, _) => return "/> ... |> @var wymaga gen 2"
+        parser_ast::Node::ForIn(_, _, _) => return "ForIn (@ x in lista) wymaga gen 2"
+        parser_ast::Node::WhileLoop(_, _) => return "WhileLoop (?~) wymaga gen 2"
+        parser_ast::Node::MatchExpr(_, _) => return "MatchExpr (? switch) wymaga gen 2"
+        parser_ast::Node::Arithmetic(_, _) => return "Arytmetyka $() wymaga gen 2"
+        parser_ast::Node::ArenaFuncDef(_, _, _) => return "Arena function (:: def) wymaga gen 2"
+        parser_ast::Node::ArenaFuncCall(_, _) => return "Arena function call (::) wymaga gen 2"
+        _ => return ""
+    end
+    return ""
+end
+
+pub fn parse_tokens(toks: [parser_lexer::Token]) -> ParseOut is
+    let p: Ps = Ps { toks: toks, pos: 0, arenas: [], err: "", err_pos: 0 }
+    let mut nodes: [parser_ast::Node] = []
+    while p.err == "" is
+        skip_newlines(p)
+        let k: parser_lexer::TokKind = peek_kind(p)
+        if k == parser_lexer::TokKind::TEof is break end
+        if k == parser_lexer::TokKind::TDone is
+            p.pos += 1
+            continue
+        end
+        let before: int = p.pos
+        let r: NodeRes = parse_node(p)
+        if r.has is nodes.push(r.node) end
+        if p.pos == before && p.err == "" is
+            fail(p, "Nieoczekiwany token na pozycji " + to_string(p.pos) + " (parser nie przesunął pozycji)")
+        end
+    end
+    return ParseOut { nodes: nodes, gen: parser_gen::gen_default(), shebang: parser_gen::shebang_parse(""), err: p.err, line: 0, col: 0 }
+end
+
+pub fn parse_source_with_meta(source: string) -> ParseOut is
+    let pre: parser_gen::Preprocessed = parser_gen::preprocess(source)
+    let g: parser_gen::Gen = parser_gen::extract_gen(pre.source)
+    let empty: ParseOut = ParseOut { nodes: [], gen: g, shebang: pre.shebang, err: "", line: 0, col: 0 }
+    if g.err != "" is
+        return ParseOut { nodes: [], gen: g, shebang: pre.shebang, err: "Błąd deklaracji gena: " + g.err, line: 0, col: 0 }
+    end
+    let lx: parser_lexer::LexResult = parser_lexer::tokenize(pre.source)
+    if lx.err != "" is
+        return ParseOut { nodes: [], gen: g, shebang: pre.shebang, err: "Błąd leksera: " + lx.err + " (" + to_string(lx.line) + ":" + to_string(lx.col) + ")", line: lx.line, col: lx.col }
+    end
+    let out: ParseOut = parse_tokens(lx.toks)
+    if out.err != "" is
+        return ParseOut { nodes: out.nodes, gen: g, shebang: pre.shebang, err: out.err, line: 0, col: 0 }
+    end
+    if parser_gen::gen_number(g) < 2 is
+        for n in out.nodes is
+            let v: string = gen1_violation(n)
+            if v != "" is
+                return ParseOut { nodes: [], gen: g, shebang: pre.shebang, err: "Błąd deklaracji gena: " + v + " — zmień na `using <gen 2>`", line: 0, col: 0 }
+            end
+        end
+    end
+    return ParseOut { nodes: out.nodes, gen: g, shebang: pre.shebang, err: "", line: 0, col: 0 }
+end
+
+;; ── features (gen 2) ─────────────────────────────────────────────────────────
+fn add_f(out: [string], f: string) is
+    if !out.contains(f) is out.push(f) end
+end
+
+fn visit(nodes: [parser_ast::Node], out: [string]) is
+    for n in nodes is
+        match n is
+            parser_ast::Node::PipeToVar(_, _, _) => add_f(out, "pipe-var")
+            parser_ast::Node::BuiltinCmd(_) => add_f(out, "coreutils")
+            parser_ast::Node::BuiltinPipeToVar(_, _) => add_f(out, "coreutils")
+            parser_ast::Node::Arithmetic(_, _) => add_f(out, "arith")
+            parser_ast::Node::DirImport(_) => add_f(out, "import-dir")
+            parser_ast::Node::HackerOsApi(_, _) => add_f(out, "hackeros-api")
+            parser_ast::Node::VarDecl(_, t, _) => if !parser_ast::vartype_is_any(t) is add_f(out, "typed-vars") end
+            parser_ast::Node::ForIn(_, _, b) => add_f(out, "for-in")
+            parser_ast::Node::WhileLoop(_, b) => add_f(out, "while")
+            parser_ast::Node::MatchExpr(_, arms) => add_f(out, "switch")
+            parser_ast::Node::ArenaFuncDef(_, _, b) => add_f(out, "arena")
+            parser_ast::Node::ArenaFuncCall(_, _) => add_f(out, "arena")
+            parser_ast::Node::ExternDef(_, _, b) => add_f(out, "extern")
+            parser_ast::Node::Goroutine(nm, b) => if nm != "" is add_f(out, "named-goroutines") end
+            _ => visit_noop()
+        end
+        visit_children(n, out)
+    end
+end
+
+fn visit_noop() is
+end
+
+fn visit_children(n: parser_ast::Node, out: [string]) is
+    match n is
+        parser_ast::Node::ForIn(_, _, b) => visit(b, out)
+        parser_ast::Node::WhileLoop(_, b) => visit(b, out)
+        parser_ast::Node::MatchExpr(_, arms) => for a in arms is visit(a.body, out) end
+        parser_ast::Node::ArenaFuncDef(_, _, b) => visit(b, out)
+        parser_ast::Node::ExternDef(_, _, b) => visit(b, out)
+        parser_ast::Node::Goroutine(_, b) => visit(b, out)
+        parser_ast::Node::RepeatN(_, b) => visit(b, out)
+        parser_ast::Node::FuncDef(_, b) => visit(b, out)
+        parser_ast::Node::Conditional(_, b) => visit(b, out)
+        parser_ast::Node::Block(b) => visit(b, out)
+        _ => visit_noop()
+    end
+end
+
+pub fn gen2_features_used(nodes: [parser_ast::Node]) -> [string] is
+    let mut out: [string] = []
+    visit(nodes, out)
+    return out
+end
