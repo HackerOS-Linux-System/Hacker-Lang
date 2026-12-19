@@ -1,0 +1,203 @@
+using "2026"
+;; core_envmgr — izolowane środowiska bibliotek `hl env ...` (port core/src/env_manager.rs).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> colors" from "colors"
+mod core_sys
+mod core_hk
+mod core_config
+
+struct HlEnv is
+    pub name: string
+    pub path: string
+    pub libs_dir: string
+    pub meta_dir: string
+    pub cache_dir: string
+    pub lock_file: string
+    pub env_meta: string
+end
+
+pub fn env_from_path(path: string) -> HlEnv is
+    return HlEnv { name: core_sys::basename(path), path: path, libs_dir: path + "/libs", meta_dir: path + "/meta", cache_dir: path + "/cache", lock_file: path + "/meta/bit.lock", env_meta: path + "/env.hk" }
+end
+
+fn env_exists(e: HlEnv) -> bool is return fs::exists(e.path) end
+
+fn resolve_location(s: string) -> [string] is
+    if s.contains("/") || s.starts_with(".") is
+        let abs: string = core_sys::trim_nl(core_sys::run_capture("realpath -m " + core_sys::sq(s)).out)
+        return [core_sys::basename(abs), abs]
+    end
+    return [s, core_config::envs_base_dir() + "/" + s]
+end
+
+fn hr() is write(colors::bright_black(str::repeat("─", 60))) end
+
+fn header(title: string) is
+    write("")
+    write("  " + colors::bold(colors::bright_magenta(title)))
+    hr()
+end
+
+;; zwraca "" lub komunikat błędu
+pub fn cmd_env_create(name_or_path: string) -> string is
+    let loc: [string] = resolve_location(name_or_path)
+    let e: HlEnv = env_from_path(loc[1])
+    if env_exists(e) is return "Środowisko '" + loc[0] + "' już istnieje w " + loc[1] end
+    header("hl env create")
+    write("  Nazwa:       " + colors::bold(colors::bright_cyan(loc[0])))
+    write("  Lokalizacja: " + colors::bright_white(loc[1]))
+    write("")
+    core_sys::mkdir_p(e.libs_dir)
+    core_sys::mkdir_p(e.meta_dir)
+    core_sys::mkdir_p(e.cache_dir)
+    fs::write(e.lock_file, "{}\n")
+    let h: core_hk::Hk = core_hk::hk_new()
+    core_hk::hk_set(h, "env", "name", loc[0])
+    core_hk::hk_set(h, "env", "path", loc[1])
+    core_hk::hk_set(h, "env", "created", core_sys::trim_nl(core_sys::run_capture("date -u +%Y-%m-%dT%H:%M:%SZ").out))
+    core_hk::hk_set(h, "paths", "libs", e.libs_dir)
+    core_hk::hk_set(h, "paths", "meta", e.meta_dir)
+    core_hk::hk_set(h, "paths", "cache", e.cache_dir)
+    core_hk::hk_set(h, "paths", "lock", e.lock_file)
+    core_hk::hk_save(h, e.env_meta)
+    write("  " + colors::bold(colors::green("✓")) + " Środowisko utworzone.")
+    write("")
+    write("  Aby wejść:   " + colors::bold(colors::bright_cyan("hl env enter " + loc[0])))
+    write("  Po wejściu bit install działa w izolowanym środowisku.")
+    write("")
+    hr()
+    return ""
+end
+
+fn show_packages(e: HlEnv) is
+    if !fs::exists(e.libs_dir) is return end
+    let names: [string] = core_sys::sort_strings(fs::list_dir(e.libs_dir))
+    if names.len() == 0 is
+        write("  Pakiety: " + colors::bright_black("(brak)"))
+        return
+    end
+    write("  Pakiety (" + to_string(names.len()) + "):")
+    for n in names is write("    • " + colors::bright_white(n)) end
+end
+
+pub fn cmd_env_enter(name_or_path: string) -> string is
+    let mut loc: [string] = []
+    if name_or_path != "" is loc = resolve_location(name_or_path)
+    else is
+        if fs::exists("env.hk") is
+            let cwd: string = fs::cwd()
+            loc = [core_sys::basename(cwd), cwd]
+        else is
+            return "Nie podano nazwy środowiska i brak env.hk w bieżącym katalogu.\nUżycie: hl env enter <nazwa> lub hl env enter <ścieżka>"
+        end
+    end
+    let e: HlEnv = env_from_path(loc[1])
+    if !env_exists(e) is return "Środowisko '" + loc[0] + "' nie istnieje.\n  Utwórz je: hl env create " + loc[0] end
+    if !core_config::set_active_env(loc[0], loc[1]) is return "Nie można zapisać konfiguracji (" + core_config::config_path() + ")" end
+    osenv::set("HL_ENV_NAME", loc[0])
+    osenv::set("HL_ENV_PATH", loc[1])
+    osenv::set("HL_ENV_LIBS", e.libs_dir)
+    osenv::set("HL_ENV_LOCK", e.lock_file)
+    osenv::set("HL_ENV_ACTIVE", "1")
+    osenv::set("BIT_HOME", e.libs_dir)
+    osenv::set("BIT_LOCK_FILE", e.lock_file)
+    osenv::set("BIT_CACHE_DIR", e.cache_dir)
+    osenv::set("BIT_META_DIR", e.meta_dir)
+    header("hl env enter")
+    write("  " + colors::bright_cyan("→") + " Wchodzę do środowiska: " + colors::bold(colors::bright_cyan(loc[0])))
+    write("  Lokalizacja: " + colors::bright_white(loc[1]))
+    write("  Libs:        " + colors::bright_white(e.libs_dir))
+    write("  Lock:        " + colors::bright_white(e.lock_file))
+    write("  Config:      " + colors::bright_black(core_config::config_path()))
+    write("")
+    write("  " + colors::bold(colors::green("✓")) + " Środowisko aktywne. bit install instaluje teraz do tego env.")
+    write("")
+    show_packages(e)
+    write("")
+    write("  Aby opuścić:  " + colors::bold(colors::yellow("exit")) + "  (lub: hl env exit)")
+    hr()
+    ;; podpowłoka z aktywnym środowiskiem
+    let sh: string = osenv::get("SHELL")
+    let mut shell: string = "bash"
+    if sh != "" is shell = sh end
+    core_sys::run_tty("PS1='(hl:" + loc[0] + ") \\u@\\h:\\w\\$ ' " + core_sys::sq(shell) + " --norc -i")
+    core_config::clear_active_env()
+    return ""
+end
+
+pub fn cmd_env_exit() -> string is
+    let h: core_hk::Hk = core_config::load_config()
+    let name: string = core_config::active_env_name(h)
+    if name == "" is
+        write("  " + colors::bright_black("Brak aktywnego środowiska."))
+        return ""
+    end
+    core_config::clear_active_env()
+    for v in ["HL_ENV_NAME", "HL_ENV_PATH", "HL_ENV_LIBS", "HL_ENV_LOCK", "HL_ENV_ACTIVE", "BIT_HOME", "BIT_LOCK_FILE", "BIT_CACHE_DIR", "BIT_META_DIR"] is osenv::remove(v) end
+    write("  " + colors::bold(colors::green("✓")) + " Opuszczono środowisko: " + colors::bright_cyan(name))
+    return ""
+end
+
+pub fn cmd_env_remove(name_or_path: string) -> string is
+    let loc: [string] = resolve_location(name_or_path)
+    let e: HlEnv = env_from_path(loc[1])
+    if !env_exists(e) is return "Środowisko '" + loc[0] + "' nie istnieje." end
+    let h: core_hk::Hk = core_config::load_config()
+    if core_config::active_env_path(h) == loc[1] is return "Środowisko '" + loc[0] + "' jest aktywne — najpierw: hl env exit" end
+    fs::rmdir_all(e.path)
+    write("  " + colors::bold(colors::green("✓")) + " Usunięto środowisko: " + colors::bright_cyan(loc[0]))
+    return ""
+end
+
+pub fn cmd_env_list() -> string is
+    let base: string = core_config::envs_base_dir()
+    header("hl env list")
+    if !fs::exists(base) is
+        write("  " + colors::bright_black("(brak środowisk) — utwórz: hl env create <nazwa>"))
+        hr()
+        return ""
+    end
+    let h: core_hk::Hk = core_config::load_config()
+    let active: string = core_config::active_env_name(h)
+    let names: [string] = core_sys::sort_strings(fs::list_dir(base))
+    if names.len() == 0 is write("  " + colors::bright_black("(brak środowisk)")) end
+    for n in names is
+        let mut mark: string = "  "
+        if n == active is mark = colors::bold(colors::green("● ")) end
+        write("  " + mark + colors::bright_white(n))
+    end
+    hr()
+    return ""
+end
+
+pub fn cmd_env_status() -> string is
+    let h: core_hk::Hk = core_config::load_config()
+    let name: string = core_config::active_env_name(h)
+    header("hl env status")
+    if name == "" is
+        write("  Aktywne środowisko: " + colors::bright_black("(global)"))
+        write("  Libs:               " + colors::bright_white(core_config::effective_libs_dir(h)))
+    else is
+        let e: HlEnv = env_from_path(core_config::active_env_path(h))
+        write("  Aktywne środowisko: " + colors::bold(colors::bright_cyan(name)))
+        write("  Lokalizacja:        " + colors::bright_white(e.path))
+        write("  Libs:               " + colors::bright_white(e.libs_dir))
+        write("  Lock:               " + colors::bright_white(e.lock_file))
+        show_packages(e)
+    end
+    hr()
+    return ""
+end
+
+pub fn cmd_env_help() is
+    header("hl env — izolowane środowiska bibliotek")
+    write("  hl env create <nazwa|ścieżka>   Utwórz środowisko")
+    write("  hl env enter  [nazwa|ścieżka]   Wejdź (bit install działa w izolacji)")
+    write("  hl env exit                     Opuść aktywne środowisko")
+    write("  hl env remove <nazwa|ścieżka>   Usuń środowisko")
+    write("  hl env list                     Lista środowisk")
+    write("  hl env status                   Stan aktywnego środowiska")
+    hr()
+end
