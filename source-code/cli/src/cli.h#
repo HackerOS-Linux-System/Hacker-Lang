@@ -1,0 +1,613 @@
+using "2026"
+;; cli_main — wiersz poleceń `hl` (port cli/src: main.rs, cli.rs, run.rs, compile.rs, scripts.rs,
+;; info.rs, guard.rs). Zamiast clap — mały ręczny parser argumentów.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> colors" from "colors"
+mod parser_ast
+mod parser_gen
+mod parser_parser
+mod core_env
+mod core_sys
+mod core_exec
+mod core_libs
+mod core_envmgr
+mod core_diagnostics
+mod core_hlib
+mod compiler_bytecode
+mod compiler_cache
+mod compiler_lib
+mod jit_engine
+mod jit_runner
+mod shell_lib
+mod cli_ast
+mod cli_hlib
+
+pub let HL_SCRIPTS_DIR: string = "/usr/share/HackerOS/Scripts/Bin"
+pub let HL_MAIN_LIBS_DIR: string = "/usr/lib/HackerOS/Hacker-Lang/main-libs"
+pub let HL_VERSION_STR: string = "gen 2"
+
+fn magenta_b(s: string) -> string is return colors::bold(colors::bright_magenta(s)) end
+fn err_b() -> string is return colors::bold(colors::red("BŁĄD")) end
+
+;; ── guard ────────────────────────────────────────────────────────────────────
+fn die_not_hackeros() is
+    core_sys::eprint(magenta_b("hl:") + " " + colors::bold(colors::white("Hacker Lang działa wyłącznie na HackerOS.")))
+    core_sys::eprint("    " + colors::bright_black("https://github.com/HackerOS-Linux-System"))
+    core_sys::eprint("    " + colors::bright_black("dev/test: uruchom HL_NOT_ON_HACKEROS=YES"))
+    exit(1)
+end
+
+fn check_hackeros_only() is
+    if osenv::get("HL_NOT_ON_HACKEROS") == "YES" is return end
+    if !fs::exists("/usr/share/HackerOS/") is die_not_hackeros() end
+    if !fs::exists("/usr/lib/HackerOS/") is die_not_hackeros() end
+    if !fs::exists("/usr/bin/hacker") is die_not_hackeros() end
+    let mut ok: bool = false
+    for l in str::split(fs::read("/etc/os-release"), "\n") is
+        if l == "NAME=\"HackerOS\"" is ok = true end
+    end
+    if !ok is die_not_hackeros() end
+end
+
+;; ── run ──────────────────────────────────────────────────────────────────────
+fn inject_args(env: core_env::Env, args: [string]) is
+    core_env::set_var(env, "argc", core_env::Value::VNum(args.len() + 0.0))
+    let mut i: int = 0
+    while i < args.len() is
+        core_env::set_var(env, "arg" + to_string(i), core_env::Value::VStr(args[i]))
+        i += 1
+    end
+end
+
+fn run_file_with_diag(file: string, env: core_env::Env, verbose: bool) -> int is
+    if !fs::exists(file) is
+        core_sys::eprint(err_b() + " Plik nie istnieje: " + file)
+        return 1
+    end
+    if verbose is
+        let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(file))
+        if p.err == "" is
+            let mut sb: string = "(brak)"
+            if p.shebang.present is sb = p.shebang.raw end
+            core_sys::eprint("  Gen: " + colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen))) + "  Shebang: " + colors::bright_black(sb))
+        end
+    end
+    core_env::set_var(env, "HL_SCRIPT", core_env::Value::VStr(file))
+    return shell_lib::run_file(file, env)
+end
+
+fn run_file_jit(file: string, args: [string]) -> int is
+    if !fs::exists(file) is
+        core_sys::eprint(err_b() + " " + file + ": No such file or directory (os error 2)")
+        return 1
+    end
+    let source: string = fs::read(file)
+    let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
+    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
+    if diags.len() > 0 is
+        core_diagnostics::emit_all(diags, core_sys::basename(file), source)
+        let sum: core_diagnostics::DiagSummary = core_diagnostics::summary_of(diags)
+        core_diagnostics::summary_print(sum)
+        if core_diagnostics::summary_has_errors(sum) is return 2 end
+    end
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is
+        core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), core_sys::basename(file), source)
+        return 2
+    end
+    ;; VM nie widzi funkcji z bibliotek `# <...>` — takie skrypty od razu idą do interpretera
+    for line in str::split(source, "\n") is
+        if line.starts_with("# <") is
+            core_sys::eprint(colors::bright_black("[hl] skrypt importuje biblioteki — używam interpretera"))
+            let env: core_env::Env = core_env::env_new()
+            inject_args(env, args)
+            return run_file_with_diag(file, env, false)
+        end
+    end
+    let err: [string] = []
+    let code: int = jit_runner::run_hl_file(file, args, err)
+    ;; błąd w trakcie wykonania: NIE uruchamiamy skryptu drugi raz (podwójne efekty uboczne)
+    if err.len() > 0 && !err[0].starts_with("compile: ") is
+        core_sys::eprint(err_b() + " " + err[0])
+        return 1
+    end
+    if err.len() > 0 is
+        ;; JIT/VM zawiódł — fallback do tree-walk interpretera (jak w wersji Rust)
+        core_sys::eprint(colors::bright_black("[hl] pipeline bytecode: " + err[0] + " — fallback do interpretera"))
+        let env: core_env::Env = core_env::env_new()
+        inject_args(env, args)
+        return run_file_with_diag(file, env, false)
+    end
+    return code
+end
+
+fn run_bc_direct(file: string, args: [string]) -> int is
+    let err: [string] = []
+    let code: int = jit_runner::run_bc_file(file, args, err)
+    if err.len() > 0 is
+        core_sys::eprint(colors::bold(colors::red("BŁĄD .bc:")) + " " + err[0])
+        return 1
+    end
+    return code
+end
+
+fn run_source_with_diag(fname: string, source: string, env: core_env::Env) -> int is
+    return shell_lib::execute_source(source, fname, env)
+end
+
+;; ── compile ──────────────────────────────────────────────────────────────────
+fn cmd_compile(file: string, output: string) -> int is
+    if !fs::exists(file) is
+        core_sys::eprint(err_b() + " Plik nie istnieje: " + file)
+        return 1
+    end
+    if file.ends_with(".hl") is
+        core_sys::eprint(magenta_b("hl compile:") + " " + colors::bright_white(file) + " → .bc")
+        let t0: int = now_ms()
+        let r: compiler_lib::CompileRes = compiler_lib::compile_hl_to_bc(file, output)
+        if !r.ok is
+            core_sys::eprint(colors::bold(colors::red("BŁĄD kompilacji:")) + " " + r.error)
+            return 1
+        end
+        write(colors::bold(colors::green("✓")) + " " + colors::bright_white(r.path) + " (" + to_string(now_ms() - t0) + "ms)")
+        return 0
+    end
+    if file.ends_with(".bc") is
+        core_sys::eprint(magenta_b("hl compile:") + " Kompilacja .bc → ELF nie jest jeszcze dostępna w gen 2.")
+        core_sys::eprint("  Użyj " + colors::bright_cyan("hl run plik.bc") + " aby uruchomić bytecode.")
+        return 1
+    end
+    core_sys::eprint(err_b() + " Nieznane rozszerzenie pliku: " + file)
+    return 1
+end
+
+fn now_ms() -> int is
+    return parser_ast::str_to_int_safe(str::trim(core_sys::run_capture("date +%s%3N").out))
+end
+
+;; ── scripts ──────────────────────────────────────────────────────────────────
+fn cmd_exec(name: string, args: [string], verbose: bool) -> int is
+    let mut path: string = ""
+    if fs::exists(HL_SCRIPTS_DIR + "/" + name + ".hl") is path = HL_SCRIPTS_DIR + "/" + name + ".hl"
+    elsif fs::exists(HL_SCRIPTS_DIR + "/" + name) is path = HL_SCRIPTS_DIR + "/" + name end
+    if path == "" is
+        core_sys::eprint(err_b() + " Skrypt '" + colors::bright_white(name) + "' nie znaleziony w " + colors::bright_black(HL_SCRIPTS_DIR))
+        core_sys::eprint("  Użyj " + colors::bright_cyan("hl search all") + " aby zobaczyć dostępne skrypty.")
+        return 1
+    end
+    if verbose is core_sys::eprint(magenta_b("hl exec:") + " " + colors::bright_white(path)) end
+    let env: core_env::Env = core_env::env_new()
+    inject_args(env, args)
+    core_env::set_var(env, "HL_EXEC_NAME", core_env::Value::VStr(name))
+    return run_file_with_diag(path, env, verbose)
+end
+
+fn script_description(path: string) -> string is
+    let mut n: int = 0
+    for line in str::split(fs::read(path), "\n") is
+        n += 1
+        if n > 8 is break end
+        let t: string = str::trim(line)
+        if t.starts_with("///") is
+            let d: string = str::trim(str::slice(t, 3, t.len()))
+            if d != "" is return d end
+        end
+        if t.starts_with(";;") is
+            let d: string = str::trim(str::slice(t, 2, t.len()))
+            if d != "" && !d.starts_with("=") is return d end
+        end
+        if t != "" && !t.starts_with("#") && !t.starts_with(";") && !t.starts_with("using") is break end
+    end
+    return ""
+end
+
+fn cmd_search(query: string) is
+    if !fs::is_dir(HL_SCRIPTS_DIR) is
+        core_sys::eprint(err_b() + " Katalog skryptów nie istnieje: " + colors::bright_black(HL_SCRIPTS_DIR))
+        return
+    end
+    let mut scripts: [string] = []
+    for n in core_sys::sort_strings(fs::list_dir(HL_SCRIPTS_DIR)) is
+        if n.ends_with(".hl") is scripts.push(str::slice(n, 0, n.len() - 3)) end
+    end
+    let show_all: bool = str::to_lower(query) == "all"
+    let mut matched: [string] = []
+    for s in scripts is
+        if show_all || str::to_lower(s).contains(str::to_lower(query)) is matched.push(s) end
+    end
+    if matched.len() == 0 is
+        write(magenta_b("hl search:") + " Brak skryptów pasujących do '" + colors::bright_yellow(query) + "'")
+        return
+    end
+    let mut what: string = to_string(matched.len()) + " wyników dla '" + query + "'"
+    if show_all is what = to_string(matched.len()) + " skryptów" end
+    write(magenta_b("hl search:") + " " + colors::bright_black(HL_SCRIPTS_DIR) + " — " + colors::bright_white(what))
+    write("")
+    for name in matched is
+        write("  " + colors::bold(colors::bright_white(str::pad_end(name, 35, " "))) + " " + colors::bright_black(colors::bright_cyan("hl exec " + name)))
+        let d: string = script_description(HL_SCRIPTS_DIR + "/" + name + ".hl")
+        if d != "" is write("  " + str::repeat(" ", 35) + "  " + colors::bright_black(d)) end
+        write("")
+    end
+end
+
+;; ── info ─────────────────────────────────────────────────────────────────────
+fn print_version() is
+    write(magenta_b("Hacker Lang") + " " + colors::bright_white(HL_VERSION_STR))
+    write("")
+    write(colors::bright_yellow("Komponenty (przepisane na H# + bit.io):"))
+    write("  parser_*       gen 2  -- Lexer, Parser, AST, Gen, Shebang")
+    write("  core_*         gen 2  -- Executor, Env, Quick Functions, Diagnostics (nidus), hlib (hlib API)")
+    write("  coreutils_lib  gen 2  -- Wbudowane coreutils (/> ...)")
+    write("  compiler_*     gen 2  -- Bytecode compiler (AST → .bc) + optymalizator")
+    write("  jit_*          gen 2  -- VM + JIT (Cranelift z bit.io przez hlib API)")
+    write("  shell_lib      gen 2  -- REPL, Shell, Completion")
+    write("  playground     gen 2  -- wasm (biblioteka wasm z bit.io)")
+    write("  hl-docs / hlh  gen 2  -- Dokumentacja TUI / tłumacz .hl")
+    write("")
+    write(colors::bright_yellow("Tryby wykonania:"))
+    write("  " + colors::bold(colors::bright_green("tree-walk")) + " (domyślny)     -- stabilny, pełna obsługa @VAR")
+    write("  " + colors::bold(colors::bright_yellow("JIT pipeline")) + " (hl run --jit) -- .hl→.bc→VM + Cranelift (pętle numeryczne)")
+    write("  " + colors::bold(colors::bright_cyan(".bc execute")) + " (hl run plik.bc) -- bezpośrednie wykonanie bytecode")
+    write("")
+    write(colors::bright_yellow("System Genów:"))
+    write("  Aktualny max gen: " + colors::bold(colors::bright_magenta("gen " + to_string(parser_gen::HL_MAX_GEN))))
+    write("  Deklaracja:       " + colors::bright_cyan("using <gen 2>"))
+    write("")
+    write(colors::bright_yellow("Importy:"))
+    write("  " + colors::bright_cyan("# <main/nazwa>") + "      -- biblioteka standardowa")
+    write("  " + colors::bright_magenta("# <bit/nazwa>") + "       -- biblioteka bit")
+    write("  " + colors::bright_yellow("# <hlib/nazwa>") + "      -- archiwum .hlib (hlib API)")
+    write("  " + colors::bright_blue("# <github/user/repo>") + " -- GitHub")
+    write("")
+    write(colors::bright_yellow("Skrypty systemowe:"))
+    write("  Katalog:  " + colors::bright_white(HL_SCRIPTS_DIR))
+    write("  Szukaj:   " + colors::bright_cyan("hl search <nazwa> | hl search all"))
+    write("  Uruchom:  " + colors::bright_cyan("hl exec <nazwa>"))
+end
+
+fn print_help() is
+    write(magenta_b("hl") + " — Hacker Lang " + HL_VERSION_STR + " (H# + bit.io)")
+    write("
+UŻYCIE:
+  hl <plik.hl|plik.bc> [-- args...]     uruchom skrypt
+  hl -c '<kod>'                         uruchom kod z linii poleceń
+  hl <komenda> ...
+
+KOMENDY:
+  run [--jit] <plik> [-- args]   uruchom (domyślnie: tree-walk; --jit: bytecode+Cranelift)
+  compile <plik.hl> [-o out.bc]  kompiluj do bytecode
+  check [--meta] <plik>          lint + parsowanie (diagnostyki nidus)
+  ast <plik>                     drzewo składniowe (JSON)
+  gen-info <plik>                gen, shebang, liczba węzłów
+  repl | shell [-c CMD]          REPL / powłoka hl
+  exec <nazwa> | search <q|all>  skrypty systemowe " + HL_SCRIPTS_DIR + "
+  lib | env <create|enter|exit|remove|list|status>
+  hlib <build|inspect|verify|keygen|pubkey|fingerprint|bind|extract|list|find|install|remove>
+  clean | cache-info             cache bytecode (.bc)
+  jit-info                       stan JIT: Cranelift (bit.io) przez hlib API
+  docs | version | help
+
+OPCJE GLOBALNE: -v/--verbose, --install-deps")
+end
+
+fn cmd_jit_info() -> int is
+    write(colors::bold(colors::bright_cyan("=== JIT (Cranelift z bit.io) ===")))
+    let path: string = core_hlib::find_path_lang("cranelift", "*", "hackerscript", fs::cwd())
+    write("  hlib API:        " + core_hlib::api_version())
+    if path == "" is
+        write("  cranelift.hlib:  " + colors::bright_black("(nie znaleziono w hlibs/ — biblioteka może być zlinkowana statycznie przez bit)"))
+    else is
+        write("  cranelift.hlib:  " + colors::bright_white(path))
+        let l: core_hlib::Loaded = core_hlib::open_verified(path, "")
+        if l.ok is write("  weryfikacja:     " + colors::green("OK (check_strict)") + ", wpisów: " + to_string(l.paths.len()))
+        else is write("  weryfikacja:     " + colors::red("BŁĄD: ") + l.error) end
+    end
+    let e: jit_engine::Engine = jit_engine::engine_new()
+    write("  " + jit_engine::engine_summary(e))
+    write("  próg trace:      " + to_string(e.threshold) + " iteracji (HL_JIT_TRACE_THRESHOLD)")
+    return 0
+end
+
+;; ── check / gen-info / ast ───────────────────────────────────────────────────
+fn cmd_check(file: string, show_meta: bool) -> int is
+    if !fs::exists(file) is
+        core_sys::eprint(err_b() + " Plik nie istnieje: " + file)
+        return 1
+    end
+    let source: string = fs::read(file)
+    let fname: string = core_sys::basename(file)
+    let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
+    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
+    let mut code: int = 0
+    if diags.len() > 0 is
+        core_diagnostics::emit_all(diags, fname, source)
+        let sum: core_diagnostics::DiagSummary = core_diagnostics::summary_of(diags)
+        core_diagnostics::summary_print(sum)
+        if core_diagnostics::summary_has_errors(sum) is code = 2 end
+    end
+    if code == 0 is
+        let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+        if p.err != "" is
+            core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), fname, source)
+            code = 1
+        else is
+            write(colors::bold(colors::green("OK")) + " " + colors::bright_white(file) + " (" + to_string(p.nodes.len()) + " węzłów, gen " + to_string(parser_gen::gen_number(p.gen)) + ", " + to_string(diags.len()) + " ostrzeżeń)")
+            if show_meta is
+                write("  Gen:     " + colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen))))
+                if p.shebang.present is write("  Shebang: " + colors::bright_black(p.shebang.raw)) end
+                write("  Funkcjonalności gen 2: " + str::join(parser_parser::gen2_features_used(p.nodes), ", "))
+            end
+        end
+    end
+    return code
+end
+
+fn cmd_gen_info(file: string) -> int is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(file))
+    if p.err != "" is
+        core_sys::eprint(err_b() + " " + p.err)
+        return 1
+    end
+    write(colors::bold(colors::bright_cyan("=== Hacker Lang Meta ===")))
+    write("  Plik:    " + colors::bright_white(file))
+    write("  Gen:     " + colors::bold(colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen)))))
+    if p.shebang.present is write("  Shebang: " + colors::bright_black(p.shebang.raw)) else is write("  Shebang: " + colors::bright_black("(brak)")) end
+    write("  Węzły:   " + colors::bright_white(to_string(p.nodes.len())))
+    return 0
+end
+
+fn cmd_ast(file: string) -> int is
+    let source: string = fs::read(file)
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is
+        core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), core_sys::basename(file), source)
+        return 1
+    end
+    write(cli_ast::nodes_to_json(p.nodes))
+    return 0
+end
+
+fn tail_from(args: [string], from: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = from
+    while i < args.len() is
+        out.push(args[i])
+        i += 1
+    end
+    return out
+end
+
+;; dzieli argumenty na (przed `--`, po `--`)
+fn split_dashdash(args: [string]) -> [[string]] is
+    let mut before: [string] = []
+    let mut after: [string] = []
+    let mut seen: bool = false
+    for a in args is
+        if !seen && a == "--" is seen = true
+        elsif seen is after.push(a)
+        else is before.push(a) end
+    end
+    return [before, after]
+end
+
+fn fail_env(e: string) -> int is
+    if e == "" is return 0 end
+    core_sys::eprint(err_b() + " " + e)
+    return 1
+end
+
+pub fn main_cli() -> int is
+    check_hackeros_only()
+    let raw: [string] = osenv::args()
+    ;; osenv::args() = [argv0, ...]
+    let mut args: [string] = []
+    let mut verbose: bool = false
+    let mut i: int = 1
+    while i < raw.len() is
+        let a: string = raw[i]
+        if a == "-v" || a == "--verbose" is verbose = true
+        elsif a == "--install-deps" is osenv::set("HL_INSTALL_DEPS", "1")
+        else is args.push(a) end
+        i += 1
+    end
+    osenv::set("HL_SELF", raw[0])
+    if args.len() == 0 is
+        let env: core_env::Env = core_env::env_new()
+        shell_lib::run_interactive(env)
+        return 0
+    end
+    let cmd: string = args[0]
+    let rest: [string] = tail_from(args, 1)
+    if cmd == "-c" || cmd == "--code" is
+        if rest.len() == 0 is
+            core_sys::eprint(err_b() + " -c wymaga kodu")
+            return 2
+        end
+        let env: core_env::Env = core_env::env_new()
+        inject_args(env, tail_from(rest, 1))
+        return run_source_with_diag("<inline>", rest[0], env)
+    end
+    if cmd == "help" || cmd == "--help" || cmd == "-h" is
+        print_help()
+        return 0
+    end
+    if cmd == "--version" || cmd == "-V" || cmd == "version" is
+        if cmd == "version" is print_version() else is write("hl " + HL_VERSION_STR) end
+        return 0
+    end
+    if cmd == "run" is
+        let sp: [[string]] = split_dashdash(rest)
+        let mut jit: bool = false
+        let mut file: string = ""
+        for a in sp[0] is
+            if a == "--jit" is jit = true
+            elsif file == "" is file = a end
+        end
+        if file == "" is
+            core_sys::eprint(err_b() + " Użycie: hl run [--jit] <plik> [-- args]")
+            return 2
+        end
+        if file.ends_with(".bc") is return run_bc_direct(file, sp[1]) end
+        if jit is return run_file_jit(file, sp[1]) end
+        let env: core_env::Env = core_env::env_new()
+        inject_args(env, sp[1])
+        return run_file_with_diag(file, env, verbose)
+    end
+    if cmd == "compile" is
+        let mut file: string = ""
+        let mut out: string = ""
+        let mut k: int = 0
+        while k < rest.len() is
+            if rest[k] == "-o" || rest[k] == "--output" is
+                k += 1
+                if k < rest.len() is out = rest[k] end
+            elsif rest[k] == "--shared" is k += 0
+            elsif file == "" is file = rest[k] end
+            k += 1
+        end
+        if file == "" is
+            core_sys::eprint(err_b() + " Użycie: hl compile <plik.hl> [-o out.bc]")
+            return 2
+        end
+        return cmd_compile(file, out)
+    end
+    if cmd == "exec" is
+        if rest.len() == 0 is
+            core_sys::eprint(err_b() + " Użycie: hl exec <nazwa> [-- args]")
+            return 2
+        end
+        let sp: [[string]] = split_dashdash(tail_from(rest, 1))
+        return cmd_exec(rest[0], sp[1], verbose)
+    end
+    if cmd == "search" is
+        if rest.len() == 0 is
+            core_sys::eprint(err_b() + " Użycie: hl search <nazwa|all>")
+            return 2
+        end
+        cmd_search(rest[0])
+        return 0
+    end
+    if cmd == "repl" is
+        shell_lib::run_interactive(core_env::env_new())
+        return 0
+    end
+    if cmd == "shell" is
+        let env: core_env::Env = core_env::env_new()
+        let mut conf: string = ""
+        let mut c: string = ""
+        let mut k: int = 0
+        while k < rest.len() is
+            if (rest[k] == "-c" || rest[k] == "--command") && k + 1 < rest.len() is
+                c = rest[k + 1]
+                k += 1
+            elsif (rest[k] == "--config") && k + 1 < rest.len() is
+                conf = rest[k + 1]
+                k += 1
+            end
+            k += 1
+        end
+        if c != "" is return run_source_with_diag("<shell -c>", c, env) end
+        shell_lib::run_as_shell(conf, env)
+        return 0
+    end
+    if cmd == "check" is
+        let mut file: string = ""
+        let mut meta: bool = false
+        for a in rest is
+            if a == "--meta" is meta = true elsif file == "" is file = a end
+        end
+        if file == "" is
+            core_sys::eprint(err_b() + " Użycie: hl check [--meta] <plik>")
+            return 2
+        end
+        return cmd_check(file, meta)
+    end
+    if cmd == "ast" is
+        if rest.len() == 0 is return 2 end
+        return cmd_ast(rest[0])
+    end
+    if cmd == "gen-info" is
+        if rest.len() == 0 is return 2 end
+        return cmd_gen_info(rest[0])
+    end
+    if cmd == "clean" is
+        core_libs::cmd_clean_cache()
+        let n: int = compiler_cache::cache_clean_all()
+        if n > 0 is write(colors::green("✓") + " Usunięto " + to_string(n) + " plików .bc z cache.")
+        else is write(colors::bright_black("Cache .bc jest pusty.")) end
+        return 0
+    end
+    if cmd == "cache-info" is
+        jit_runner::print_cache_stats()
+        return 0
+    end
+    if cmd == "jit-info" is return cmd_jit_info() end
+    if cmd == "lib" is
+        if rest.len() > 0 && rest[0] == "list" is
+            core_libs::cmd_lib_list()
+            return 0
+        end
+        write("")
+        write(colors::bold(colors::bright_cyan("  Hacker Lang — system bibliotek")))
+        write("")
+        write("  Biblioteki HL są instalowane przez manager pakietów bit.")
+        write("    " + colors::bold(colors::bright_green("bit install <nazwa>")) + "   /   " + colors::bold(colors::bright_red("bit remove <nazwa>")))
+        write("")
+        write("  Składnia importu w plikach .hl:")
+        write("    " + colors::bright_cyan("# <main/net>") + "  -- biblioteka standardowa")
+        write("    " + colors::bright_magenta("# <bit/hashlib>") + "  -- biblioteka bit")
+        write("    " + colors::bright_yellow("# <hlib/nazwa>") + "  -- archiwum .hlib")
+        write("    " + colors::bright_blue("# <github/user/repo>") + "  -- GitHub")
+        write("")
+        write("  Biblioteki main: " + colors::bright_white(HL_MAIN_LIBS_DIR))
+        write("")
+        return 0
+    end
+    if cmd == "docs" is
+        let docs: string = "/usr/lib/HackerOS/Hacker-Lang/hl-docs"
+        if !fs::exists(docs) is
+            core_sys::eprint(magenta_b("hl docs:") + " Binarka hl-docs nie znaleziona.")
+            core_sys::eprint("  Oczekiwana ścieżka: " + colors::bright_white(docs))
+            core_sys::eprint("  Zainstaluj: " + colors::bright_cyan("sudo hl-docs-install"))
+            return 1
+        end
+        return core_sys::run_tty(core_sys::sq(docs))
+    end
+    if cmd == "env" is
+        if rest.len() == 0 || rest[0] == "help" is
+            core_envmgr::cmd_env_help()
+            return 0
+        end
+        let sub: string = rest[0]
+        let mut arg: string = ""
+        if rest.len() > 1 is arg = rest[1] end
+        if sub == "create" is return fail_env(core_envmgr::cmd_env_create(arg)) end
+        if sub == "enter" is return fail_env(core_envmgr::cmd_env_enter(arg)) end
+        if sub == "exit" is return fail_env(core_envmgr::cmd_env_exit()) end
+        if sub == "remove" is return fail_env(core_envmgr::cmd_env_remove(arg)) end
+        if sub == "list" is return fail_env(core_envmgr::cmd_env_list()) end
+        if sub == "status" is return fail_env(core_envmgr::cmd_env_status()) end
+        core_envmgr::cmd_env_help()
+        return 2
+    end
+    if cmd == "hlib" is
+        if rest.len() == 0 is
+            core_sys::eprint(err_b() + " Użycie: hl hlib <build|inspect|verify|keygen|pubkey|fingerprint|bind|extract|list|find|install|remove> ...")
+            return 2
+        end
+        return cli_hlib::run(rest[0], tail_from(rest, 1))
+    end
+    ;; domyślnie: plik
+    if !fs::exists(cmd) is
+        core_sys::eprint(err_b() + " Plik nie istnieje: " + cmd)
+        return 1
+    end
+    let sp: [[string]] = split_dashdash(rest)
+    if cmd.ends_with(".bc") is return run_bc_direct(cmd, sp[1]) end
+    let env: core_env::Env = core_env::env_new()
+    inject_args(env, rest)
+    return run_file_with_diag(cmd, env, verbose)
+end
