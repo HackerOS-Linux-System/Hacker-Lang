@@ -1,0 +1,124 @@
+using "2026"
+;; cli_ast — `hl ast plik.hl`: zrzut drzewa składniowego jako JSON (zastępuje serde_json::to_string_pretty).
+use "std -> strings" from "str"
+use "bit -> hlib" from "hlib"
+mod parser_ast
+mod parser_gen
+
+fn q(s: string) -> string is return hlib::quote_json(s) end
+
+fn parts_json(parts: [parser_ast::StringPart]) -> string is
+    let mut xs: [string] = []
+    for p in parts is
+        match p is
+            parser_ast::StringPart::Literal(s) => xs.push("{\"Literal\":" + q(s) + "}")
+            parser_ast::StringPart::Var(v) => xs.push("{\"Var\":" + q(v) + "}")
+            parser_ast::StringPart::DynVar(inner) => xs.push("{\"DynVar\":" + parts_json(inner) + "}")
+        end
+    end
+    return "[" + str::join(xs, ",") + "]"
+end
+
+fn mode_name(m: parser_ast::CommandMode) -> string is
+    match m is
+        parser_ast::CommandMode::Plain => return "Plain"
+        parser_ast::CommandMode::Sudo => return "Sudo"
+        parser_ast::CommandMode::Isolated => return "Isolated"
+        parser_ast::CommandMode::IsolatedSudo => return "IsolatedSudo"
+        parser_ast::CommandMode::WithVars => return "WithVars"
+        parser_ast::CommandMode::WithVarsSudo => return "WithVarsSudo"
+        parser_ast::CommandMode::WithVarsIsolated => return "WithVarsIsolated"
+        parser_ast::CommandMode::Builtin => return "Builtin"
+    end
+    return "Plain"
+end
+
+fn vtype_name(t: parser_ast::VarType) -> string is
+    match t is
+        parser_ast::VarType::TString => return "String"
+        parser_ast::VarType::TInt => return "Int"
+        parser_ast::VarType::TFloat => return "Float"
+        parser_ast::VarType::TBool => return "Bool"
+        parser_ast::VarType::TList => return "List"
+        parser_ast::VarType::TMap => return "Map"
+        parser_ast::VarType::TAny => return "Any"
+    end
+    return "Any"
+end
+
+fn value_json(v: parser_ast::VarValue) -> string is
+    match v is
+        parser_ast::VarValue::VString(s) => return "{\"String\":" + q(s) + "}"
+        parser_ast::VarValue::VNumber(n) => return "{\"Number\":" + to_string(n) + "}"
+        parser_ast::VarValue::VBool(b) => return "{\"Bool\":" + to_string(b) + "}"
+        parser_ast::VarValue::VCmdOutput(c) => return "{\"CmdOutput\":" + q(c) + "}"
+        parser_ast::VarValue::VInterpolated(p) => return "{\"Interpolated\":" + parts_json(p) + "}"
+        parser_ast::VarValue::VInt(n) => return "{\"Int\":" + to_string(n) + "}"
+        parser_ast::VarValue::VFloat(n) => return "{\"Float\":" + to_string(n) + "}"
+        parser_ast::VarValue::VArithmetic(e) => return "{\"Arithmetic\":" + q(e) + "}"
+        _ => return "{\"List\":[]}"
+    end
+    return "null"
+end
+
+fn list_json(nodes: [parser_ast::Node]) -> string is
+    let mut xs: [string] = []
+    for n in nodes is xs.push(node_json(n)) end
+    return "[" + str::join(xs, ",") + "]"
+end
+
+fn node_json(n: parser_ast::Node) -> string is
+    match n is
+        parser_ast::Node::Print(p) => return "{\"Print\":{\"parts\":" + parts_json(p) + "}" + "}"
+        parser_ast::Node::QuickCall(name, a) => return "{\"QuickCall\":{\"name\":" + q(name) + ",\"args\":" + parts_json(a) + "}" + "}"
+        parser_ast::Node::QuickPipeToVar(name, a, v) => return "{\"QuickPipeToVar\":{\"name\":" + q(name) + ",\"args\":" + parts_json(a) + ",\"var_name\":" + q(v) + "}" + "}"
+        parser_ast::Node::Command(raw, mode, interp) => return "{\"Command\":{\"raw\":" + q(raw) + ",\"mode\":" + q(mode_name(mode)) + ",\"interpolate\":" + to_string(interp) + "}" + "}"
+        parser_ast::Node::BuiltinCmd(raw) => return "{\"BuiltinCmd\":{\"raw\":" + q(raw) + "}" + "}"
+        parser_ast::Node::BuiltinPipeToVar(raw, v) => return "{\"BuiltinPipeToVar\":{\"raw\":" + q(raw) + ",\"var_name\":" + q(v) + "}" + "}"
+        parser_ast::Node::HshCommand(raw) => return "{\"HshCommand\":{\"raw\":" + q(raw) + "}" + "}"
+        parser_ast::Node::Background(raw) => return "{\"Background\":{\"raw\":" + q(raw) + "}" + "}"
+        parser_ast::Node::RepeatN(c, b) => return "{\"RepeatN\":{\"count\":" + to_string(c) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::VarDecl(name, t, v) => return "{\"VarDecl\":{\"name\":" + q(name) + ",\"var_type\":" + q(vtype_name(t)) + ",\"value\":" + value_json(v) + "}" + "}"
+        parser_ast::Node::Export(name, v) => return "{\"Export\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::VarRef(name) => return "{\"VarRef\":" + q(name) + "}"
+        parser_ast::Node::Dependency(name, pkg) => return "{\"Dependency\":{\"name\":" + q(name) + ",\"apt_package\":" + q(pkg) + "}" + "}"
+        parser_ast::Node::Import(lib, d) => return "{\"Import\":{\"lib\":" + q(lib) + ",\"detail\":" + q(d) + "}" + "}"
+        parser_ast::Node::FileImport(p, d) => return "{\"FileImport\":{\"path\":" + q(p) + ",\"detail\":" + q(d) + "}" + "}"
+        parser_ast::Node::DirImport(p) => return "{\"DirImport\":{\"path\":" + q(p) + "}" + "}"
+        parser_ast::Node::FuncDef(name, b) => return "{\"FuncDef\":{\"name\":" + q(name) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::FuncCall(name) => return "{\"FuncCall\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::ArenaFuncDef(name, size, b) => return "{\"ArenaFuncDef\":{\"name\":" + q(name) + ",\"size\":" + q(parser_ast::arena_display(size)) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::ArenaFuncCall(name, a) => return "{\"ArenaFuncCall\":{\"name\":" + q(name) + ",\"args\":" + parts_json(a) + "}" + "}"
+        parser_ast::Node::Conditional(c, b) => is
+            let mut k: string = "Ok"
+            match c is
+                parser_ast::ConditionKind::CondErr => k = "Err"
+                _ => k = "Ok"
+            end
+            return "{\"Conditional\":{\"condition\":" + q(k) + ",\"body\":" + list_json(b) + "}" + "}"
+        end
+        parser_ast::Node::ForIn(v, it, b) => return "{\"ForIn\":{\"var\":" + q(v) + ",\"iterable\":" + parts_json(it) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::WhileLoop(c, b) => return "{\"WhileLoop\":{\"condition\":" + parts_json(c) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::MatchExpr(s, arms) => is
+            let mut xs: [string] = []
+            for a in arms is xs.push("{\"pattern\":" + q(a.pattern) + ",\"body\":" + list_json(a.body) + "}") end
+            return "{\"MatchExpr\":{\"subject\":" + parts_json(s) + ",\"arms\":[" + str::join(xs, ",") + "]}" + "}"
+        end
+        parser_ast::Node::Arithmetic(e, a) => return "{\"Arithmetic\":{\"expr\":" + q(e) + ",\"assign_to\":" + q(a) + "}" + "}"
+        parser_ast::Node::PipeToVar(c, m, v) => return "{\"PipeToVar\":{\"command\":" + q(c) + ",\"mode\":" + q(mode_name(m)) + ",\"var_name\":" + q(v) + "}" + "}"
+        parser_ast::Node::HackerOsApi(t, a) => return "{\"HackerOsApi\":{\"tool\":" + q(t.display) + ",\"binary\":" + q(t.binary) + ",\"args\":" + parts_json(a) + "}" + "}"
+        parser_ast::Node::Goroutine(name, b) => return "{\"Goroutine\":{\"name\":" + q(name) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::ChannelOp(name) => return "{\"ChannelOp\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::Channel(name) => return "{\"Channel\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::BlockComment(s) => return "{\"BlockComment\":" + q(s) + "}"
+        parser_ast::Node::DocComment(s) => return "{\"DocComment\":" + q(s) + "}"
+        parser_ast::Node::LineComment(s) => return "{\"LineComment\":" + q(s) + "}"
+        parser_ast::Node::Block(b) => return "{\"Block\":" + list_json(b) + "}"
+        parser_ast::Node::ExternDef(f, rt, b) => return "{\"ExternDef\":{\"file\":" + q(f) + ",\"runtime\":" + q(parser_gen::runtime_name(rt)) + ",\"body\":" + list_json(b) + "}" + "}"
+    end
+    return "null"
+end
+
+pub fn nodes_to_json(nodes: [parser_ast::Node]) -> string is
+    return list_json(nodes)
+end
