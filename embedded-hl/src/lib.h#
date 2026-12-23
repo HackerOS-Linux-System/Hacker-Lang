@@ -1,0 +1,3 @@
+using: 2027
+;; embedded-hl — `get [workspace::embedded-hl] from [*]`, API w module `hl_embed`.
+mod hl_embed
