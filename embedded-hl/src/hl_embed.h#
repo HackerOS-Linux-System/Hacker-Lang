@@ -1,0 +1,132 @@
+using: 2027
+;; hl_embed — Hacker Lang jako język skryptowy wewnątrz programu H# (w stylu mlua).
+;;
+;;   let hl: hl_embed::Hl = hl_embed::new_sandboxed()
+;;   hl_embed::set_str(hl, "name", "Ala")
+;;   let r: hl_embed::Result = hl_embed::eval(hl, "<- Hej @name")
+;;   ;; r.ok, r.value == "Hej Ala"
+get [std::strings as str] from [*]
+get [std::fs as fs] from [*]
+get [std::conv as conv] from [*]
+get [workspace::hl-core] from [*]
+
+pub struct Hl is
+    pub env: core_env::Env
+end
+
+pub struct Result is
+    pub ok: bool
+    pub value: string    ;; to, co skrypt / funkcja zwróciła przez `<-`
+    pub code: int        ;; kod ostatniej komendy albo z `exit`
+    pub error: string    ;; "" gdy ok
+end
+
+fn make(sandbox: bool) -> Hl is
+    let e: core_env::Env = core_env::env_new()
+    e.embedded = true
+    e.sandbox = sandbox
+    return Hl { env: e }
+end
+
+;; pełny dostęp: powłoka, pliki, sieć — tylko dla zaufanych skryptów
+pub fn new() -> Hl is return make(false) end
+
+;; bez powłoki, plików, sieci, importów i zmiennych środowiskowych procesu.
+;; Nie ogranicza czasu ani pamięci, więc nie jest granicą bezpieczeństwa przeciw DoS.
+pub fn new_sandboxed() -> Hl is return make(true) end
+
+;; ── zmienne ──────────────────────────────────────────────────────────────────
+pub fn set_str(hl: Hl, name: string, v: string) is core_env::set_var(hl.env, name, core_env::Value::VStr(v)) end
+pub fn set_int(hl: Hl, name: string, v: int) is core_env::set_var(hl.env, name, core_env::Value::VNum(v + 0.0)) end
+pub fn set_bool(hl: Hl, name: string, v: bool) is core_env::set_var(hl.env, name, core_env::Value::VBool(v)) end
+
+pub fn set_list(hl: Hl, name: string, items: [string]) is
+    let mut xs: [core_env::Value] = []
+    for x in items is xs.push(core_env::Value::VStr(x)) end
+    core_env::set_var(hl.env, name, core_env::Value::VList(xs))
+end
+
+pub fn set_map(hl: Hl, name: string, keys: [string], values: [string]) is
+    let mut ks: [string] = []
+    let mut vs: [core_env::Value] = []
+    let mut i: int = 0
+    while i < keys.len() && i < values.len() is
+        ks.push(keys[i])
+        vs.push(core_env::Value::VStr(values[i]))
+        i += 1
+    end
+    core_env::set_var(hl.env, name, core_env::Value::VMap(ks, vs))
+end
+
+pub fn has(hl: Hl, name: string) -> bool is return core_env::has_var(hl.env, name) end
+
+pub fn get_str(hl: Hl, name: string) -> string is
+    if !core_env::has_var(hl.env, name) is return "" end
+    return core_env::value_to_string(core_env::get_var(hl.env, name))
+end
+
+pub fn get_int(hl: Hl, name: string) -> int is
+    return conv::float_to_int(core_env::value_as_f64(core_env::get_var(hl.env, name)))
+end
+
+pub fn get_list(hl: Hl, name: string) -> [string] is
+    let mut out: [string] = []
+    match core_env::get_var(hl.env, name) is
+        core_env::Value::VList(xs) => for x in xs is out.push(core_env::value_to_string(x)) end
+        core_env::Value::VMap(ks, _) => for k in ks is out.push(k) end
+        _ => if core_env::has_var(hl.env, name) is out.push(get_str(hl, name)) end
+    end
+    return out
+end
+
+;; ── funkcje hosta ────────────────────────────────────────────────────────────
+;; w skrypcie: `::nazwa a b |> @wynik` albo `-- nazwa a b |> @wynik`
+pub fn register(hl: Hl, name: string, f: fn([string]) -> string) is
+    core_env::register_host(hl.env, name, f)
+end
+
+;; ── wykonanie ────────────────────────────────────────────────────────────────
+fn failure(msg: string, code: int) -> Result is
+    return Result { ok: false, value: "", code: code, error: msg }
+end
+
+fn result_of(hl: Hl, r: core_exec::ExecRes, returned: bool) -> Result is
+    if r.fatal.contains(core_exec::EXIT_SIGNAL) is
+        let c: int = hl.env.exit_code
+        if c == 0 is return Result { ok: true, value: "", code: 0, error: "" } end
+        return failure("skrypt zakończył się przez exit " + to_string(c), c)
+    end
+    if r.fatal != "" is return failure(r.fatal, 1) end
+    let mut v: string = ""
+    if returned is v = hl.env.ret end
+    return Result { ok: true, value: v, code: r.code, error: "" }
+end
+
+;; "" gdy składnia jest poprawna
+pub fn check(source: string) -> string is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    return p.err
+end
+
+;; wykonuje kod; zmienne i funkcje zostają w `hl` dla kolejnych wywołań
+pub fn eval(hl: Hl, source: string) -> Result is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is return failure(p.err, 2) end
+    hl.env.exit_code = -1
+    hl.env.ret = ""
+    let body: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, hl.env)
+    let returned: bool = body.ret
+    return result_of(hl, core_exec::finish(body, hl.env), returned)
+end
+
+pub fn eval_file(hl: Hl, path: string) -> Result is
+    if !fs::is_file(path) is return failure("plik nie istnieje: " + path, 1) end
+    return eval(hl, fs::read(path))
+end
+
+;; woła funkcję zdefiniowaną w skrypcie (`: nazwa(a, b) def`)
+pub fn call(hl: Hl, name: string, args: [string]) -> Result is
+    hl.env.exit_code = -1
+    let body: core_exec::ExecRes = core_exec::call_function(hl.env, name, args)
+    return result_of(hl, core_exec::finish(body, hl.env), true)
+end
