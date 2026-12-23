@@ -1,0 +1,18 @@
+[package]
+-> name        => embedded-hl
+-> version     => 3.0.0
+-> description => Osadzanie Hacker Lang w H# (odpowiednik mlua)
+-> license     => MPL-2.0
+-> lang        => h#
+
+[edition]
+-> edition   => 2026
+-> toolchain => 1.1
+
+[layout]
+-> src => src
+
+[dependencies]
+-> colors => newest
+-> nidus => newest
+-> hlib => newest
