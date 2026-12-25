@@ -1,4 +1,4 @@
-mod engine
-mod interpreter
-mod runner
-mod runtime
+mod jit_engine
+mod jit_interpreter
+mod jit_runner
+mod jit_runtime
