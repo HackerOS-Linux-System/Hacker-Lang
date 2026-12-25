@@ -10,7 +10,7 @@ mod parser_parser
 mod core_env
 mod core_sys
 mod core_exec
-mod core_hlib
+mod hlib_main
 mod core_hk
 mod core_config
 
@@ -230,12 +230,12 @@ fn host_arch() -> string is
 end
 
 fn find_hlib(name: string, version: string) -> string is
-    return core_hlib::find_path(name, version, fs::cwd())
+    return hlib_main::find_path(name, version, fs::cwd())
 end
 
 fn hlib_not_found(name: string) -> string is
     let mut tried: string = ""
-    for d in core_hlib::search_dirs(name, fs::cwd()) is tried = tried + "  " + d + "/" + name + "[-<wersja>].hlib\n" end
+    for d in hlib_main::search_dirs(name, fs::cwd()) is tried = tried + "  " + d + "/" + name + "[-<wersja>].hlib\n" end
     return "Biblioteka hlib '" + name + "' nie znaleziona. Sprawdzono:\n" + tried + "\nZbuduj ja: hl hlib build <plik.hl> -o hlibs/" + name + ".hlib\nalbo umiesc gotowe archiwum w jednym z powyzszych katalogow."
 end
 
@@ -246,7 +246,7 @@ fn load_hlib(name: string, version: string, env: core_env::Env) -> string is
 end
 
 fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string is
-    let l: core_hlib::Loaded = core_hlib::open_verified(path, trusted_key())
+    let l: hlib_main::Loaded = hlib_main::open_verified(path, trusted_key())
     if !l.ok is return ".hlib '" + name + "' nie przeszedl weryfikacji (" + path + "): " + l.error end
     if osenv::get("HL_HLIB_REQUIRE_SIGNED") == "1" && !l.trusted is
         return ".hlib '" + name + "' nie jest podpisany zaufanym kluczem (HL_HLIB_REQUIRE_SIGNED=1)"
@@ -255,7 +255,7 @@ fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string
     ;; artefakt `ast` (dla Hacker Lang: źródło .hl) — pierwszy pasujący wpis ast/*
     for e in l.paths is
         if e.starts_with("ast/") is
-            let src: string = core_hlib::entry_text(path, e)
+            let src: string = hlib_main::entry_text(path, e)
             if src != "" is
                 let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(src)
                 if p.err != "" is return ".hlib '" + name + "': nie mozna sparsowac artefaktu ast: " + p.err end
@@ -272,9 +272,9 @@ fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string
     let triple: string = host_arch()
     for e in l.paths is
         if e.contains("/" + triple + "/") && e.ends_with(".so") is
-            let cache: string = hl_cache_dir() + "/hlib/" + name + "-" + str::slice(core_hlib::sha256_of_file(path), 0, 16)
+            let cache: string = hl_cache_dir() + "/hlib/" + name + "-" + str::slice(hlib_main::sha256_of_file(path), 0, 16)
             core_sys::mkdir_p(cache)
-            let err: string = core_hlib::extract_entry(path, e, cache)
+            let err: string = hlib_main::extract_entry(path, e, cache)
             if err != "" is return ".hlib '" + name + "': nie mozna wypakowac .so: " + err end
             let out: string = cache + "/" + core_sys::basename(e)
             core_env::set_var(env, "HLIB_" + pre + "_LOADED", core_env::Value::VBool(true))
