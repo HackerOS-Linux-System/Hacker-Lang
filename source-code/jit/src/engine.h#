@@ -18,7 +18,7 @@ use "bit -> cranelift" from "cl"
 mod parser_ast
 mod compiler_bytecode
 mod jit_runtime
-mod core_hlib
+mod hlib_main
 mod core_sys
 
 pub let TRACE_THRESHOLD: int = 50
@@ -51,9 +51,9 @@ end
 ;; ── dostępność: hlib API + test Cranelift ────────────────────────────────────
 pub fn probe_cranelift() -> string is
     ;; "" = dostępne, inaczej powód niedostępności
-    let path: string = core_hlib::find_path_lang("cranelift", "*", "hackerscript", "")
+    let path: string = hlib_main::find_path_lang("cranelift", "*", "hackerscript", "")
     if path != "" is
-        let l: core_hlib::Loaded = core_hlib::open_verified(path, "")
+        let l: hlib_main::Loaded = hlib_main::open_verified(path, "")
         if !l.ok is return "cranelift.hlib nie przeszedł weryfikacji: " + l.error end
     end
     return ""
@@ -268,6 +268,37 @@ fn slot_idx(a: Analysis, key: string) -> int is
     return slot_of(a.slot_names, key)
 end
 
+;; ── mostek list ──────────────────────────────────────────────────────────────
+;; Binding cranelift przyjmuje listy jako uchwyty List_Int / List_Float (fasada C-ABI),
+;; a nie tablice H#, więc każde wywołanie buduje uchwyt i zwalnia go po użyciu.
+fn int_list(xs: [int]) -> int is
+    let h: int = cl::List_Int_new()
+    for x in xs is cl::List_Int_push(h, x) end
+    return h
+end
+
+fn emit_jump(f: int, block: int, args: [int]) is
+    let h: int = int_list(args)
+    cl::cl_jump(f, block, h)
+    cl::List_Int_free(h)
+end
+
+fn emit_brif(f: int, cond: int, then_block: int, then_args: [int], else_block: int, else_args: [int]) is
+    let t: int = int_list(then_args)
+    let x: int = int_list(else_args)
+    cl::cl_brif(f, cond, then_block, t, else_block, x)
+    cl::List_Int_free(t)
+    cl::List_Int_free(x)
+end
+
+fn call_floats(jit: int, name: string, args: [f64]) -> f64 is
+    let h: int = cl::List_Float_new()
+    for a in args is cl::List_Float_push(h, a) end
+    let out: f64 = cl::cl_call_f(jit, name, h)
+    cl::List_Float_free(h)
+    return out
+end
+
 ;; buduje jedną funkcję zwracającą slot `ret_slot`; zwraca "" lub błąd
 fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: int, end_: int, name: string, ret_slot: int) -> string is
     let n: int = a.slot_names.len()
@@ -292,7 +323,7 @@ fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: i
         if k >= 0 is init.push(cl::cl_param(f, k)) else is init.push(zero) end
         s += 1
     end
-    cl::cl_jump(f, blocks[block_index(a, start)], init)
+    emit_jump(f, blocks[block_index(a, start)], init)
     ;; ciała bloków
     let mut bi: int = 0
     while bi < a.leaders.len() is
@@ -359,7 +390,7 @@ fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: i
             elsif op == compiler_bytecode::Op::Jump is
                 let mut dest: int = exit_block
                 if i.a >= start && i.a <= end_ is dest = blocks[block_index(a, i.a)] end
-                cl::cl_jump(f, dest, cur)
+                emit_jump(f, dest, cur)
                 terminated = true
             elsif op == compiler_bytecode::Op::JumpIfFalse || op == compiler_bytecode::Op::JumpIfTrue is
                 let c: int = cl::cl_fcmp(f, "ne", cur[slot_idx(a, "r" + to_string(i.a))], zero)
@@ -367,8 +398,8 @@ fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: i
                 if i.b >= start && i.b <= end_ is taken = blocks[block_index(a, i.b)] end
                 let mut fall: int = exit_block
                 if pc + 1 <= end_ is fall = blocks[block_index(a, pc + 1)] end
-                if op == compiler_bytecode::Op::JumpIfFalse is cl::cl_brif(f, c, fall, cur, taken, cur)
-                else is cl::cl_brif(f, c, taken, cur, fall, cur) end
+                if op == compiler_bytecode::Op::JumpIfFalse is emit_brif(f, c, fall, cur, taken, cur)
+                else is emit_brif(f, c, taken, cur, fall, cur) end
                 terminated = true
             end
             pc += 1
@@ -376,7 +407,7 @@ fn build_function(e: Engine, m: compiler_bytecode::Module, a: Analysis, start: i
         if !terminated is
             let mut nextb: int = exit_block
             if pc <= end_ && block_index(a, pc) >= 0 is nextb = blocks[block_index(a, pc)] end
-            cl::cl_jump(f, nextb, cur)
+            emit_jump(f, nextb, cur)
         end
         bi += 1
     end
@@ -414,7 +445,7 @@ fn run_trace(e: Engine, m: compiler_bytecode::Module, st: jit_runtime::State, t:
     end
     ;; zmienne nie będące wejściem, a odczytywane w regionie, zaczynają od 0 (jak nieustawione)
     let mut results: [f64] = []
-    for fname in t.fn_names is results.push(cl::cl_call_f(e.jit, fname, args)) end
+    for fname in t.fn_names is results.push(call_floats(e.jit, fname, args)) end
     let mut k: int = 0
     while k < t.out_slots.len() is
         let key: string = t.slot_names[t.out_slots[k]]
