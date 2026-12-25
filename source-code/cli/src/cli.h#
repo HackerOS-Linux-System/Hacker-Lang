@@ -14,7 +14,7 @@ mod core_exec
 mod core_libs
 mod core_envmgr
 mod core_diagnostics
-mod core_hlib
+mod hlib_main
 mod compiler_bytecode
 mod compiler_cache
 mod compiler_lib
@@ -295,13 +295,13 @@ end
 
 fn cmd_jit_info() -> int is
     write(colors::bold(colors::bright_cyan("=== JIT (Cranelift z bit.io) ===")))
-    let path: string = core_hlib::find_path_lang("cranelift", "*", "hackerscript", fs::cwd())
-    write("  hlib API:        " + core_hlib::api_version())
+    let path: string = hlib_main::find_path_lang("cranelift", "*", "hackerscript", fs::cwd())
+    write("  hlib API:        " + hlib_main::api_version())
     if path == "" is
         write("  cranelift.hlib:  " + colors::bright_black("(nie znaleziono w hlibs/ — biblioteka może być zlinkowana statycznie przez bit)"))
     else is
         write("  cranelift.hlib:  " + colors::bright_white(path))
-        let l: core_hlib::Loaded = core_hlib::open_verified(path, "")
+        let l: hlib_main::Loaded = hlib_main::open_verified(path, "")
         if l.ok is write("  weryfikacja:     " + colors::green("OK (check_strict)") + ", wpisów: " + to_string(l.paths.len()))
         else is write("  weryfikacja:     " + colors::red("BŁĄD: ") + l.error) end
     end
