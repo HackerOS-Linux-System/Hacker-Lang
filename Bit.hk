@@ -7,7 +7,7 @@
 -> lang        => h#
 
 [workspace]
--> members => ["source-code/cli", "source-code/playground", "source-code/docs"]
+-> members => ["source-code/cli", "source-code/docs", "source-code/playground"]
 
 [commands]
 -> check
