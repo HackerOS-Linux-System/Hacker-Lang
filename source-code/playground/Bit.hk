@@ -24,9 +24,6 @@
 -> wasm => newest
 
 [commands]
--> sync
---> run => ./scripts/sync-modules.sh
---> description => Skopiuj wspólne moduły czystego parsera/kompilatora/VM z ../{parser,syntax,core,compiler,jit}/src
 -> serve
 --> run => python3 -m http.server 8080 -d build
 --> description => Serwuj playground lokalnie (WASM wymaga HTTP)
