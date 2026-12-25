@@ -1,0 +1,239 @@
+using "2026"
+;; play_core — piaskownica playgroundu: ten sam parser i kompilator bytecode co natywny `hl`,
+;; a do tego mała maszyna wirtualna BEZ dostępu do systemu (w przeglądarce nie ma powłoki,
+;; procesów ani Cranelift JIT). Wyjście jest zbierane do napisu zamiast trafiać na stdout.
+;; Moduły parser_* / compiler_* / jit_runtime są brane wprost z sąsiednich pakietów.
+use "std -> strings" from "str"
+use "std -> conv" from "conv"
+mod parser_ast
+mod parser_parser
+mod parser_gen
+mod compiler_bytecode
+mod compiler_lower
+mod compiler_optimize
+mod jit_runtime
+
+;; limit instrukcji — pętla nieskończona nie może zawiesić karty przeglądarki
+let MAX_STEPS: int = 2000000
+;; limit wyjścia w bajtach
+let MAX_OUTPUT: int = 200000
+
+pub struct RunResult is
+    pub ok: bool
+    pub output: string
+    pub error: string
+    pub exit_code: int
+end
+
+struct Play is
+    pub m: compiler_bytecode::Module
+    pub st: jit_runtime::State
+    pub err: string
+    pub out: string
+    pub steps: int
+end
+
+pub fn playground_version() -> string is return "2.0.0" end
+
+fn cstr(p: Play, idx: int) -> string is
+    if idx >= 0 && idx < p.m.strings.len() is return p.m.strings[idx] end
+    return ""
+end
+
+fn unsupported(p: Play, what: string) is
+    p.err = what + " nie działa w przeglądarce (playground nie ma dostępu do systemu). Uruchom skrypt natywnie: hl run plik.hl"
+end
+
+fn emit(p: Play, text: string) is
+    p.out = p.out + text + "\n"
+    if p.out.len() > MAX_OUTPUT is p.err = "Przekroczono limit wyjścia playgroundu" end
+end
+
+fn num(p: Play, r: int) -> f64 is return jit_runtime::as_f64(jit_runtime::get_reg(p.st, r)) end
+
+fn text_of(p: Play, r: int) -> string is return jit_runtime::to_str(jit_runtime::get_reg(p.st, r)) end
+
+;; warunek zapisany napisem: porównania, true/false i @zmienna; polecenia powłoki są odrzucane
+fn condition(p: Play, cond0: string) -> bool is
+    let cond: string = str::trim(cond0)
+    if cond == "" || cond == "false" || cond == "0" is return false end
+    if cond == "true" || cond == "1" is return true end
+    for op in ["==", "!=", ">=", "<=", ">", "<"] is
+        let pos: int = cond.index_of(op)
+        if pos >= 0 is
+            let lv: string = str::trim(str::slice(cond, 0, pos))
+            let mut rv: string = str::trim(str::slice(cond, pos + op.len(), cond.len()))
+            while rv.starts_with("\"") is rv = str::slice(rv, 1, rv.len()) end
+            while rv.ends_with("\"") is rv = str::slice(rv, 0, rv.len() - 1) end
+            if op == "==" is return lv == rv end
+            if op == "!=" is return lv != rv end
+            let a: f64 = jit_runtime::as_f64(jit_runtime::v_str(lv))
+            let b: f64 = jit_runtime::as_f64(jit_runtime::v_str(rv))
+            if op == ">=" is return a >= b end
+            if op == "<=" is return a <= b end
+            if op == ">" is return a > b end
+            return a < b
+        end
+    end
+    if cond.starts_with("@") is return jit_runtime::is_truthy(jit_runtime::get_var(p.st, str::slice(cond, 1, cond.len()))) end
+    unsupported(p, "Warunek będący poleceniem powłoki")
+    return false
+end
+
+;; sygnały: 0 = dalej, 1 = skok, 2 = powrót, 3 = wywołanie funkcji
+struct Sig is
+    pub kind: int
+    pub target: int
+end
+
+fn nx() -> Sig is return Sig { kind: 0, target: 0 } end
+
+fn step(p: Play, pc: int) -> Sig is
+    let i: compiler_bytecode::Insn = p.m.insns[pc]
+    let st: jit_runtime::State = p.st
+    let op: compiler_bytecode::Op = i.op
+    if op == compiler_bytecode::Op::Nop || op == compiler_bytecode::Op::SourceLine is return nx() end
+    if op == compiler_bytecode::Op::LoadStr is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(cstr(p, i.b)))
+    elsif op == compiler_bytecode::Op::LoadNum is
+        let mut n: f64 = 0.0
+        if i.b < p.m.numbers.len() is n = p.m.numbers[i.b] end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(n))
+    elsif op == compiler_bytecode::Op::LoadBool is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(i.b != 0))
+    elsif op == compiler_bytecode::Op::LoadNil is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_nil())
+    elsif op == compiler_bytecode::Op::GetVar is
+        jit_runtime::set_reg(st, i.a, jit_runtime::get_var(st, cstr(p, i.b)))
+    elsif op == compiler_bytecode::Op::GetVarDyn is
+        jit_runtime::set_reg(st, i.a, jit_runtime::get_var(st, text_of(p, i.b)))
+    elsif op == compiler_bytecode::Op::SetVar is
+        jit_runtime::set_var(st, cstr(p, i.a), jit_runtime::get_reg(st, i.b))
+    elsif op == compiler_bytecode::Op::SetEnv is
+        jit_runtime::set_var(st, cstr(p, i.a), jit_runtime::get_reg(st, i.b))
+    elsif op == compiler_bytecode::Op::Add is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(num(p, i.b) + num(p, i.c)))
+    elsif op == compiler_bytecode::Op::Sub is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(num(p, i.b) - num(p, i.c)))
+    elsif op == compiler_bytecode::Op::Mul is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(num(p, i.b) * num(p, i.c)))
+    elsif op == compiler_bytecode::Op::Div is
+        let y: f64 = num(p, i.c)
+        let mut r: f64 = 0.0
+        if y != 0.0 is r = num(p, i.b) / y end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(r))
+    elsif op == compiler_bytecode::Op::Mod is
+        let y: int = conv::float_to_int(num(p, i.c))
+        let mut r: f64 = 0.0
+        if y != 0 is r = (conv::float_to_int(num(p, i.b)) % y) + 0.0 end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(r))
+    elsif op == compiler_bytecode::Op::Neg is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(0.0 - num(p, i.b)))
+    elsif op == compiler_bytecode::Op::CmpEq is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(jit_runtime::eq_val(jit_runtime::get_reg(st, i.b), jit_runtime::get_reg(st, i.c))))
+    elsif op == compiler_bytecode::Op::CmpNe is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(!jit_runtime::eq_val(jit_runtime::get_reg(st, i.b), jit_runtime::get_reg(st, i.c))))
+    elsif op == compiler_bytecode::Op::CmpLt is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(num(p, i.b) < num(p, i.c)))
+    elsif op == compiler_bytecode::Op::CmpLe is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(num(p, i.b) <= num(p, i.c)))
+    elsif op == compiler_bytecode::Op::CmpGt is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(num(p, i.b) > num(p, i.c)))
+    elsif op == compiler_bytecode::Op::CmpGe is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(num(p, i.b) >= num(p, i.c)))
+    elsif op == compiler_bytecode::Op::ToString is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(text_of(p, i.b)))
+    elsif op == compiler_bytecode::Op::ToNumber is
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_num(num(p, i.b)))
+    elsif op == compiler_bytecode::Op::Truthy is
+        let v: jit_runtime::RVal = jit_runtime::get_reg(st, i.b)
+        let mut b: bool = false
+        if v.k == jit_runtime::K_STR is b = condition(p, v.s) else is b = jit_runtime::is_truthy(v) end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_bool(b))
+    elsif op == compiler_bytecode::Op::Concat is
+        let mut buf: string = ""
+        for r in i.regs is buf = buf + text_of(p, r) end
+        jit_runtime::set_reg(st, i.a, jit_runtime::v_str(buf))
+    elsif op == compiler_bytecode::Op::Print is
+        emit(p, text_of(p, i.a))
+    elsif op == compiler_bytecode::Op::JumpIfFalse is
+        if !jit_runtime::is_truthy(jit_runtime::get_reg(st, i.a)) is return Sig { kind: 1, target: i.b } end
+    elsif op == compiler_bytecode::Op::JumpIfTrue is
+        if jit_runtime::is_truthy(jit_runtime::get_reg(st, i.a)) is return Sig { kind: 1, target: i.b } end
+    elsif op == compiler_bytecode::Op::Jump is
+        return Sig { kind: 1, target: i.a }
+    elsif op == compiler_bytecode::Op::Return is
+        return Sig { kind: 2, target: 0 }
+    elsif op == compiler_bytecode::Op::CallFunc is
+        return Sig { kind: 3, target: i.a }
+    elsif op == compiler_bytecode::Op::ForInStart is
+        jit_runtime::iter_start(st, i.a, str::split_whitespace(text_of(p, i.b)))
+    elsif op == compiler_bytecode::Op::ForInNext is
+        let w: [string] = jit_runtime::iter_next(st, i.a)
+        if w.len() == 0 is
+            jit_runtime::iter_end(st, i.a)
+            return Sig { kind: 1, target: i.c }
+        end
+        jit_runtime::set_reg(st, i.b, jit_runtime::v_str(w[0]))
+    elsif op == compiler_bytecode::Op::ExecCmd || op == compiler_bytecode::Op::ExecCapture is
+        unsupported(p, "Polecenie systemowe `" + text_of(p, i.a) + "`")
+    elsif op == compiler_bytecode::Op::CallQuick is
+        unsupported(p, "Quick-funkcja `" + cstr(p, i.a) + "`")
+    elsif op == compiler_bytecode::Op::HackerOsCall is
+        unsupported(p, "Narzędzie HackerOS `" + cstr(p, i.a) + "`")
+    else is
+        unsupported(p, "Ta instrukcja")
+    end
+    return nx()
+end
+
+;; wykonuje [start, end)
+fn block(p: Play, start: int, end_: int) is
+    let mut pc: int = start
+    while pc < end_ && pc < p.m.insns.len() && p.err == "" is
+        p.steps += 1
+        if p.steps > MAX_STEPS is
+            p.err = "Przerwano: przekroczono limit instrukcji (pętla nieskończona?)"
+            return
+        end
+        let sg: Sig = step(p, pc)
+        if sg.kind == 0 is pc += 1
+        elsif sg.kind == 1 is pc = sg.target
+        elsif sg.kind == 2 is return
+        else is
+            call(p, sg.target)
+            pc += 1
+        end
+    end
+end
+
+fn call(p: Play, name_idx: int) is
+    if p.st.call_depth >= jit_runtime::MAX_CALL_DEPTH is
+        p.err = "Przekroczono maksymalną głębokość wywołań"
+        return
+    end
+    let name: string = cstr(p, name_idx)
+    let fi: int = compiler_bytecode::find_func(p.m, name)
+    if fi < 0 is
+        p.err = "Niezdefiniowana funkcja: '" + name + "'"
+        return
+    end
+    let f: compiler_bytecode::FuncEntry = p.m.funcs[fi]
+    p.st.call_depth += 1
+    block(p, f.start, f.start + f.count)
+    p.st.call_depth -= 1
+end
+
+pub fn run_hl(source: string) -> RunResult is
+    let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if meta.err != "" is return RunResult { ok: false, output: "", error: meta.err, exit_code: 1 } end
+    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, "playground.hl", parser_gen::gen_number(meta.gen))
+    compiler_optimize::optimize_module(m)
+    let p: Play = Play { m: m, st: jit_runtime::state_new(m.main_regs + 16), err: "", out: "", steps: 0 }
+    jit_runtime::set_var(p.st, "HL_VERSION", jit_runtime::v_str("gen 2"))
+    jit_runtime::set_var(p.st, "HL_OS", jit_runtime::v_str("WebAssembly"))
+    jit_runtime::set_var(p.st, "HL_GEN", jit_runtime::v_str(to_string(m.gen)))
+    block(p, 0, m.insns.len())
+    if p.err != "" is return RunResult { ok: false, output: p.out, error: p.err, exit_code: 1 } end
+    return RunResult { ok: true, output: p.out, error: "", exit_code: p.st.last_exit }
+end
