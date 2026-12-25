@@ -1,13 +1,6 @@
 using "2026"
-use "workspace -> compiler"
-use "workspace -> core"
-use "workspace -> coreutils"
-use "workspace -> jit"
-use "workspace -> hlib"
-use "workspace -> parser"
-use "workspace -> shell"
-use "workspace -> syntax"
+mod cli_cli
 
 fn main() is
-    exit(cli_main::main_cli())
+    exit(cli_cli::main_cli())
 end
