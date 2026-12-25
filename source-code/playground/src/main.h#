@@ -3,8 +3,7 @@ using "2026"
 ;; Zastępuje wasm-bindgen: zamiast eksportu `run_hl` do JS strona jest budowana w całości z H#
 ;; (textarea + przycisk "Uruchom" + wyjście) i woła ten sam parser/kompilator/VM co natywny `hl`.
 use "bit -> wasm" from "wasm"
-use "workspace -> syntax"
-use "workspace -> parser"
+mod play_core
 
 pub let DEFAULT_SRC: string = "#!/usr/bin/hl\nusing <gen 2>\n\n~> Hello from Hacker Lang!\n\n% n: int = 6\n$( @n * 7 ) -> answer\n~> 6 * 7 = @answer\n\n: greet def\n    ~> Witaj, @who\ndone\n% who = playground\n-- greet\n\n@ x in a b c\n    ~> item @x\ndone\n"
 
