@@ -28,16 +28,16 @@ done
 > bash -c "mkdir -p /tmp/hl_mod_test/utils"
 
 ;; Utwórz moduł utils/math.hl
-> bash -c "printf 'using <gen 2>\n% MATH_PI = 3\n% MATH_E = 2\n: add def\n    \$(@_a + @_b) -> @_sum\ndone\n' > /tmp/hl_mod_test/utils/math.hl"
+> bash -c "printf 'using <gen 2>\n%% MATH_PI = 3\n%% MATH_E = 2\n: add def\n    \$(@_a + @_b) -> @_sum\ndone\n' > /tmp/hl_mod_test/utils/math.hl"
 
 ;; Utwórz moduł utils/str_utils.hl
-> bash -c "printf 'using <gen 2>\n% STR_EMPTY = \"\"\n: greet def\n    ~> Hello @_who\ndone\n' > /tmp/hl_mod_test/utils/str_utils.hl"
+> bash -c "printf 'using <gen 2>\n%% STR_EMPTY = \"\"\n: greet def\n    ~> Hello @_who\ndone\n' > /tmp/hl_mod_test/utils/str_utils.hl"
 
 ;; Utwórz utils/imports.hl (odpowiednik mod.rs)
 > bash -c "printf 'using <gen 2>\n;; utils/imports.hl — lista modulow w tym katalogu\n<< math.hl\n<< str_utils.hl\n' > /tmp/hl_mod_test/utils/imports.hl"
 
 ;; Utwórz plik pomocniczy do testu << bez końcówki
-> bash -c "printf 'using <gen 2>\n% HELPER_LOADED = true\n% HELPER_VALUE = from_helper\n' > /tmp/hl_mod_test/helper.hl"
+> bash -c "printf 'using <gen 2>\n%% HELPER_LOADED = true\n%% HELPER_VALUE = from_helper\n' > /tmp/hl_mod_test/helper.hl"
 
 ::nl
 
