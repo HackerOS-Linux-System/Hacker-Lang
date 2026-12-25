@@ -59,6 +59,11 @@ fn resolve_file(file: string, rt: parser_ast::ExternRuntime, env: core_env::Env)
     return expanded
 end
 
+fn is_elf(path: string) -> bool is
+    let data: string = fs::read(path)
+    return data.len() > 4 && data[1..4] == "ELF"
+end
+
 pub fn run_extern(file: string, rt: parser_ast::ExternRuntime, env: core_env::Env) -> ExtRes is
     let args: string = collect_args(env)
     let pre: string = env_prefix(env)
@@ -70,6 +75,9 @@ pub fn run_extern(file: string, rt: parser_ast::ExternRuntime, env: core_env::En
         if path != "" && !fs::exists(path) is
             if path.contains("/") is return ExtRes { code: 1, fatal: "[extern shell] Skrypt nie istnieje: '" + path + "'" } end
             cmd = pre + path + args
+        elsif is_elf(path) is
+            ;; binarka (np. /bin/echo) — uruchom wprost, powłoka nie czyta plików ELF
+            cmd = pre + core_sys::sq(path) + args
         else is
             cmd = pre + core_config::shell_cmd(cfg) + " " + core_sys::sq(path) + args
         end
