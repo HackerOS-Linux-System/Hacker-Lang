@@ -8,7 +8,7 @@ use "bit -> colors" from "colors"
 use "bit -> hlib" from "hlib"
 mod parser_ast
 mod core_sys
-mod core_hlib
+mod hlib_main
 
 fn ok_line(msg: string) is write(colors::bold(colors::green("✓")) + " " + msg) end
 fn err_line(msg: string) is core_sys::eprint(colors::bold(colors::red("BŁĄD")) + " " + msg) end
@@ -108,7 +108,7 @@ fn cmd_build(args: [string]) -> int is
             return 1
         end
     end
-    let e: string = core_hlib::build_archive(stem, version, source, bytecode, out, key)
+    let e: string = hlib_main::build_archive(stem, version, source, bytecode, out, key)
     if e != "" is
         err_line("Budowa .hlib: " + e)
         return 1
@@ -129,7 +129,7 @@ fn cmd_inspect(args: [string]) -> int is
         return 2
     end
     let path: string = pos[0]
-    let txt: string = core_hlib::manifest_text(path)
+    let txt: string = hlib_main::manifest_text(path)
     if txt == "" is
         err_line("Nie można odczytać manifestu: " + path)
         return 1
@@ -138,7 +138,7 @@ fn cmd_inspect(args: [string]) -> int is
         write(txt)
         return 0
     end
-    let m: core_hlib::ManifestInfo = core_hlib::parse_manifest(path)
+    let m: hlib_main::ManifestInfo = hlib_main::parse_manifest(path)
     write(colors::bold(colors::bright_cyan("=== .hlib ===")))
     write("  Plik:      " + path)
     write("  Nazwa:     " + colors::bold(m.name) + " " + m.version)
@@ -176,7 +176,7 @@ fn cmd_verify(args: [string]) -> int is
     let keys: [string] = flag_values(args, "--pubkey")
     let mut key: string = ""
     if keys.len() > 0 is key = keys[0] end
-    let rep: [string] = core_hlib::verify_report(pos[0], key)
+    let rep: [string] = hlib_main::verify_report(pos[0], key)
     if rep[0] == "error" is
         err_line(rep[1])
         return 1
@@ -216,7 +216,7 @@ fn cmd_keygen(args: [string]) -> int is
         err_line(out + " już istnieje (użyj --force)")
         return 1
     end
-    let kp: [string] = core_hlib::keygen()
+    let kp: [string] = hlib_main::keygen()
     fs::write(out, kp[0] + "\n")
     core_sys::system("chmod 600 " + core_sys::sq(out))
     ok_line("Klucz prywatny: " + out + " (chmod 600) — NIE udostępniaj")
@@ -230,7 +230,7 @@ fn cmd_pubkey(args: [string]) -> int is
         err_line("Użycie: hl hlib pubkey <plik_klucza>")
         return 2
     end
-    let pk: string = core_hlib::pubkey_of(read_key(pos[0]))
+    let pk: string = hlib_main::pubkey_of(read_key(pos[0]))
     if pk == "" is
         err_line("Nieprawidłowy klucz prywatny")
         return 1
@@ -273,7 +273,7 @@ fn cmd_extract(args: [string]) -> int is
     let entry: string = flag_value(args, "--entry", "")
     core_sys::mkdir_p(into)
     let mut e: string = ""
-    if entry != "" is e = core_hlib::extract_entry(pos[0], entry, into) else is e = core_hlib::extract_all(pos[0], into) end
+    if entry != "" is e = hlib_main::extract_entry(pos[0], entry, into) else is e = hlib_main::extract_all(pos[0], into) end
     if e != "" is
         err_line(e)
         return 1
@@ -283,12 +283,12 @@ fn cmd_extract(args: [string]) -> int is
 end
 
 fn hlib_dirs() -> [string] is
-    return core_hlib::search_dirs("", fs::cwd())
+    return hlib_main::search_dirs("", fs::cwd())
 end
 
 fn cmd_list(args: [string]) -> int is
     let mut found: [string] = []
-    for d in core_hlib::search_dirs("*", fs::cwd()) is
+    for d in hlib_main::search_dirs("*", fs::cwd()) is
         if fs::is_dir(d) is
             for n in core_sys::sort_strings(fs::list_dir(d)) is
                 if n.ends_with(".hlib") is found.push(core_sys::path_join(d, n)) end
@@ -313,7 +313,7 @@ fn cmd_find(args: [string]) -> int is
         err_line("Użycie: hl hlib find <nazwa> [--req ZAKRES] [--json]")
         return 2
     end
-    let p: string = core_hlib::find_path(pos[0], flag_value(args, "--req", "*"), fs::cwd())
+    let p: string = hlib_main::find_path(pos[0], flag_value(args, "--req", "*"), fs::cwd())
     if p == "" is
         err_line("Nie znaleziono: " + pos[0])
         return 1
@@ -331,7 +331,7 @@ fn cmd_install(args: [string]) -> int is
     let keys: [string] = flag_values(args, "--pubkey")
     let mut key: string = ""
     if keys.len() > 0 is key = keys[0] end
-    let l: core_hlib::Loaded = core_hlib::open_verified(pos[0], key)
+    let l: hlib_main::Loaded = hlib_main::open_verified(pos[0], key)
     if !l.ok is
         err_line(l.error)
         return 1
@@ -340,7 +340,7 @@ fn cmd_install(args: [string]) -> int is
         err_line("Archiwum nie jest podpisane zaufanym kluczem (--require-signed)")
         return 1
     end
-    let m: core_hlib::ManifestInfo = core_hlib::parse_manifest(pos[0])
+    let m: hlib_main::ManifestInfo = hlib_main::parse_manifest(pos[0])
     let mut dir: string = flag_value(args, "--dir", "")
     if dir == "" is dir = core_sys::home() + "/.hackeros/Hacker-Lang/hlibs" end
     core_sys::mkdir_p(dir)
