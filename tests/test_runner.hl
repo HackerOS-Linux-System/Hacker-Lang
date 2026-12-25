@@ -186,13 +186,13 @@ done
 ;; ── 4. Pipe do zmiennej ───────────────────────────────────────────────────────
 ~> @COLOR_BOLD [4] Pipe do zmiennej |>@COLOR_RESET
 
-> echo "hackeros" |> @_pipe_result
+> printf '%s\n' "hackeros" |> @_pipe_result
 % _assert_name = "> echo |> @var"
 % _assert_got = @_pipe_result
 % _assert_exp = hackeros
 -- assert_eq
 
->> echo "gen2" |> @_pipe_result2
+>> printf '%s\n' "gen2" |> @_pipe_result2
 % _assert_name = ">> echo |> @var"
 % _assert_got = @_pipe_result2
 % _assert_exp = gen2
@@ -307,7 +307,7 @@ done
 
 % _interp_a = Hello
 % _interp_b = World
-> echo "@_interp_a @_interp_b" |> @_interp_result
+> printf '%s\n' "@_interp_a @_interp_b" |> @_interp_result
 
 % _assert_name = "interpolacja w echo"
 % _assert_got = @_interp_result
