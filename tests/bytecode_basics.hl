@@ -160,7 +160,7 @@ done
 ;; ── 7. Pipe do zmiennej w bytecode ───────────────────────────────────────────
 ~> @COLOR_BOLD [7] Pipe |> BC@COLOR_RESET
 
-> echo "jit-test" |> @pipe_result
+> printf '%s\n' "jit-test" |> @pipe_result
 % _assert_name = "BC: pipe |>"
 % _assert_got = @pipe_result
 % _assert_exp = jit-test
