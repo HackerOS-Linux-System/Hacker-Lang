@@ -1,6 +1,6 @@
 [package]
 -> name        => hl-docs
--> version     => 2.0.0
+-> version     => 1.0.0
 -> description => Dokumentacja Hacker Lang w terminalu (TUI) — H#, bez zależności zewnętrznych.
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => MPL-2.0
