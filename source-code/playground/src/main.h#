@@ -5,7 +5,7 @@ using "2026"
 use "bit -> wasm" from "wasm"
 mod play_core
 
-pub let DEFAULT_SRC: string = "#!/usr/bin/hl\nusing <gen 2>\n\n~> Hello from Hacker Lang!\n\n% n: int = 6\n$( @n * 7 ) -> answer\n~> 6 * 7 = @answer\n\n: greet def\n    ~> Witaj, @who\ndone\n% who = playground\n-- greet\n\n@ x in a b c\n    ~> item @x\ndone\n"
+pub let DEFAULT_SRC: string = "#!/usr/bin/hl\n~> Hello from Hacker Lang!\n\n% n: int = 6\n$( @n * 7 ) -> answer\n~> 6 * 7 = @answer\n\n: greet def\n    ~> Witaj, @who\ndone\n% who = playground\n-- greet\n\n@ x in a b c\n    ~> item @x\ndone\n"
 
 fn style(el: wasm::web_dom::Element, css: string) is
     el.set_attr("style", css)
@@ -17,7 +17,7 @@ fn main() is
     style(root, "font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:24px;max-width:960px;margin-inline:auto")
 
     let title: wasm::web_dom::Element = wasm::web_dom::create("h1")
-    title.set_text("Hacker Lang playground — gen 2 (H# + wasm)")
+    title.set_text("Hacker Lang playground — 1.0 (H# + wasm)")
     root.append(title)
 
     let editor: wasm::web_dom::Element = wasm::web_dom::create("textarea")
