@@ -6,7 +6,7 @@ use "std -> strings" from "str"
 use "bit -> nidus" from "nidus"
 use "bit -> colors" from "colors"
 mod parser_ast
-mod parser_gen
+mod core_proc
 mod parser_lexer
 mod core_sys
 
@@ -90,6 +90,7 @@ end
 
 ;; wypisz na stderr (nidus renderuje na stdout/ciąg — kierujemy ciąg do stderr)
 pub fn emit(d: Diag, filename: string, source: string) is
+    core_proc::flush()
     let cfg: nidus::style::Config = nidus::config_with(nidus::auto_style(), nidus::auto_theme())
     let text: string = nidus::render(to_nidus(d, filename, source), cfg)
     core_sys::eprint(text)
@@ -218,30 +219,6 @@ pub fn lint_source(source: string) -> [Diag] is
     return diags
 end
 
-pub fn lint_gen(source: string) -> [Diag] is
-    let diags: [Diag] = []
-    let g: parser_gen::Gen = parser_gen::extract_gen(source)
-    if g.err != "" is
-        diags.push(diag_sug(diag_error("nieprawidlowa deklaracja gena: " + g.err), "poprawna skladnia: `using <gen 2>`  (max gen: " + to_string(parser_gen::HL_MAX_GEN) + ")"))
-        return diags
-    end
-    let mut seen_code: bool = false
-    let mut idx: int = 0
-    for raw in str::split(source, "\n") is
-        idx += 1
-        let t: string = str::trim(raw)
-        if t.starts_with("#!") || t.starts_with(";;") || t.starts_with("///") || t.starts_with("//") || t == "" is continue end
-        if t.starts_with("using") is
-            if seen_code is
-                diags.push(diag_sug(diag_span(diag_warning("deklaracja `using` po kodzie — gen moze nie byc uwzgledniony"), idx, 1, t.len()), "umies `using <gen N>` na samym poczatku pliku"))
-            end
-            continue
-        end
-        seen_code = true
-    end
-    return diags
-end
-
 ;; błąd parsera/leksera (komunikat tekstowy) -> Diag z odpowiednią sugestią
 pub fn parse_error_to_diag(msg: string, line: int, col: int) -> Diag is
     let mut d: Diag = diag_error(msg)
@@ -253,8 +230,6 @@ pub fn parse_error_to_diag(msg: string, line: int, col: int) -> Diag is
         d = diag_sug(diag_error("brakujace `done` — blok nie jest zamkniety"), "dodaj `done` na koncu bloku")
     elsif msg.contains("Brakujące ']'") is
         d = diag_sug(diag_error("brakujace `]` — lista eksportu nie jest zamknieta"), "dodaj `]` na koncu listy")
-    elsif msg.contains("deklaracji gena") is
-        d = diag_sug(diag_error(msg), "poprawna skladnia: `using <gen 2>`")
     elsif msg.contains("Nieoczekiwany token") is
         d = diag_sug(diag_error(msg), "sprawdz skladnie — kazda linia powinna zaczynac sie od operatora")
     end
