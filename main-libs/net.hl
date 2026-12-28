@@ -1,15 +1,11 @@
-;;; main/net.hl — Biblioteka sieciowa
-;;; /usr/lib/HackerOS/Hacker-Lang/main-libs/net.hl
-using <gen 2>
-
 % NET_LOCALHOST  = 127.0.0.1
 % NET_BROADCAST  = 255.255.255.255
 % NET_IPV6_LOCAL = ::1
 
 ;; Pobierz adres IP interfejsu
-> ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' |> @NET_MYIP
-> ip route 2>/dev/null | awk '/default/{print $3; exit}' |> @NET_GATEWAY
-> ip route 2>/dev/null | awk '/default/{print $5; exit}' |> @NET_IFACE
+> ip route get 1.1.1.1 2>/dev/null | awk '{print $7; exit}' || true |> @NET_MYIP
+> ip route 2>/dev/null | awk '/default/{print $3; exit}' || true |> @NET_GATEWAY
+> ip route 2>/dev/null | awk '/default/{print $5; exit}' || true |> @NET_IFACE
 
 ;; Porty standardowe
 % PORT_SSH    = 22
@@ -33,7 +29,7 @@ using <gen 2>
 ;; Sprawdz czy host odpowiada
 : net_ping def
     ;; Uzycie: % _net_target = 192.168.1.1 && -- net_ping
-    >> bash -c "ping -c 1 -W 2 @_net_target >/dev/null 2>&1"
+    >> ping -c 1 -W 2 @_net_target >/dev/null 2>&1
 done
 
 ;; Pobierz zewnetrzny IP
@@ -44,5 +40,5 @@ done
 ;; Sprawdz czy port jest otwarty
 : net_port_check def
     ;; Uzycie: % _net_host = host && % _net_port = 80 && -- net_port_check
-    >> bash -c "nc -z -w2 @_net_host @_net_port >/dev/null 2>&1"
+    >> nc -z -w2 @_net_host @_net_port >/dev/null 2>&1
 done
