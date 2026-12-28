@@ -1,0 +1,526 @@
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "std -> map" from "map"
+mod parser_ast
+mod parser_parser
+mod core_exec
+
+pub struct Problem is
+    pub line: int
+    pub error: bool
+    pub msg: string
+end
+
+struct Fn is
+    pub params: int
+    pub names: [string]
+    pub body: [parser_ast::Node]
+    ;; funkcja z importowanego pliku (błędy wskazują miejsce wywołania)
+    pub imported: bool
+    pub name: string
+end
+
+struct Ck is
+    pub funcs: map::Map<string, int>
+    pub fns: [Fn]
+    pub channels: map::Map<string, int>
+    ;; wszystkie nazwy, które gdziekolwiek dostają wartość (dla ciał funkcji)
+    pub all: map::Map<string, int>
+    pub out: [Problem]
+    ;; import, którego treści nie da się poznać bez uruchomienia
+    pub opaque: bool
+    pub line: int
+    pub script_dir: string
+    pub seen_files: map::Map<string, int>
+    ;; nazwy, które wnoszą importowane pliki i biblioteki
+    pub imported: map::Map<string, int>
+    pub depth: int
+    ;; funkcje właśnie sprawdzane (rekurencja) i te sprawdzone choć raz
+    pub active: map::Map<string, int>
+    pub visited_fns: map::Map<string, int>
+    pub frozen: bool
+    pub soft: bool
+    pub reported: map::Map<string, int>
+    pub context: string
+end
+
+fn builtin_names() -> [string] is
+    return ["HL_VERSION", "HL_OS", "HL_SCRIPT", "HL_SHEBANG", "HL_EXEC_NAME", "HL_SHELL_MODE", "SHELL", "argc",
+        "_arena_args", "_bg_pid", "_import_detail", "_module_dir", "_module_name", "_extern_exit", "_extern_result", "_last_bool"]
+end
+
+;; zmienne ustawiane przez wbudowane zastępniki bibliotek main/
+fn lib_names(lib: string) -> [string] is
+    if lib == "net" is return ["NET_LOCALHOST", "NET_BROADCAST"] end
+    if lib == "fs" is return ["FS_HOME", "FS_TMP", "FS_ETC", "FS_VAR_LOG"] end
+    if lib == "sys" is return ["SYS_ARCH", "SYS_HOSTNAME"] end
+    if lib == "str" is return ["STR_NEWLINE", "STR_TAB"] end
+    if lib == "crypto" is return ["CRYPTO_SHA256_CMD", "CRYPTO_MD5_CMD"] end
+    if lib == "proc" is return ["PROC_SELF_PID"] end
+    if lib == "colors" is return ["COLOR_RED", "COLOR_GREEN", "COLOR_YELLOW", "COLOR_CYAN", "COLOR_RESET", "COLOR_BOLD"] end
+    return []
+end
+
+fn report(c: Ck, error: bool, msg: string) is
+    ;; przy nieznanym imporcie brakująca nazwa może pochodzić właśnie z niego
+    let text: string = c.context + msg
+    let key: string = to_string(c.line) + ":" + text
+    if c.reported.has(key) is return end
+    c.reported.put(key, 1)
+    c.out.push(Problem { line: c.line, error: error && !c.soft, msg: text })
+end
+
+fn missing(c: Ck, msg: string) is
+    report(c, !c.opaque, msg)
+end
+
+fn def(set: map::Map<string, int>, name: string) is
+    let mut n: string = name
+    if n.ends_with("[]") is n = str::slice(n, 0, n.len() - 2) end
+    if n != "" is set.put(n, 1) end
+end
+
+fn copy_set(s: map::Map<string, int>, names: [string]) -> map::Map<string, int> is
+    let out: map::Map<string, int> = map::Map::new()
+    for n in names is
+        if s.has(n) is out.put(n, 1) end
+    end
+    return out
+end
+
+fn known(c: Ck, set: map::Map<string, int>, name: string) -> bool is
+    if set.has(name) || osenv::get(name) != "" is return true end
+    return name.starts_with("arg") && name.len() > 3 && parser_ast::is_int_str(str::slice(name, 3, name.len()))
+end
+
+fn use_parts(c: Ck, set: map::Map<string, int>, parts: [parser_ast::StringPart]) is
+    for part in parts is
+        match part is
+            parser_ast::StringPart::Var(v) => if !known(c, set, v) is missing(c, "niezdefiniowana zmienna @" + v) end
+            parser_ast::StringPart::DynVar(inner) => use_parts(c, set, inner)
+            _ => ck_noop()
+        end
+    end
+end
+
+fn use_raw(c: Ck, set: map::Map<string, int>, raw: string) is
+    if raw.contains("@") is use_parts(c, set, parser_ast::parse_string_parts(raw)) end
+end
+
+fn use_value(c: Ck, set: map::Map<string, int>, v: parser_ast::VarValue) is
+    match v is
+        parser_ast::VarValue::VInterpolated(p) => use_parts(c, set, p)
+        parser_ast::VarValue::VCmdOutput(cmd) => use_raw(c, set, cmd)
+        parser_ast::VarValue::VArithmetic(expr) => use_math(c, set, expr)
+        parser_ast::VarValue::VList(items) => for it in items is use_value(c, set, it) end
+        _ => ck_noop()
+    end
+end
+
+fn use_math(c: Ck, set: map::Map<string, int>, expr: string) is
+    let t: string = str::trim(expr)
+    if t == "" is return end
+    let f: int = byte_at(t, 0)
+    if (f >= 65 && f <= 90) || (f >= 97 && f <= 122) is
+        report(c, true, "`$( " + t + " )` to arytmetyka, nie polecenie — wynik komendy pobierz przez `> komenda |> @zmienna`")
+        return
+    end
+    use_raw(c, set, t)
+end
+
+fn ck_noop() is
+end
+
+fn body_of(n: parser_ast::Node) -> [[parser_ast::Node]] is
+    let mut out: [[parser_ast::Node]] = []
+    match n is
+        parser_ast::Node::RepeatN(_, b) => out.push(b)
+        parser_ast::Node::Conditional(_, b) => out.push(b)
+        parser_ast::Node::ForIn(_, _, b) => out.push(b)
+        parser_ast::Node::WhileLoop(_, b) => out.push(b)
+        parser_ast::Node::Block(b) => out.push(b)
+        parser_ast::Node::Defer(b) => out.push(b)
+        parser_ast::Node::Goroutine(_, b) => out.push(b)
+        parser_ast::Node::ExternDef(_, _, b) => out.push(b)
+        parser_ast::Node::FuncDef(_, _, b) => out.push(b)
+        parser_ast::Node::ArenaFuncDef(_, _, b) => out.push(b)
+        parser_ast::Node::If(arms) => for a in arms is out.push(a.body) end
+        parser_ast::Node::MatchExpr(_, arms) => for a in arms is out.push(a.body) end
+        _ => ck_noop()
+    end
+    return out
+end
+
+;; nazwa zmiennej ustawianej bezpośrednio przez instrukcję
+fn first_word(parts: [parser_ast::StringPart]) -> string is
+    if parts.len() == 0 is return "" end
+    match parts[0] is
+        parser_ast::StringPart::Literal(s) => is
+            let w: [string] = str::split_whitespace(s)
+            if w.len() > 0 is return w[0] end
+        end
+        _ => return ""
+    end
+    return ""
+end
+
+fn assigned(n: parser_ast::Node) -> string is
+    match n is
+        parser_ast::Node::VarDecl(name, _, _) => return name
+        parser_ast::Node::Export(name, _) => return name
+        parser_ast::Node::PipeToVar(_, _, v) => return v
+        parser_ast::Node::BuiltinPipeToVar(_, v) => return v
+        parser_ast::Node::QuickPipeToVar(_, _, v) => return v
+        parser_ast::Node::ForIn(v, _, _) => return v
+        parser_ast::Node::FuncCall(_, _, target) => return target
+        parser_ast::Node::ChannelOp(_, _, target) => return target
+        parser_ast::Node::Arithmetic(_, target) => return target
+        _ => return ""
+    end
+    return ""
+end
+
+fn resolve_import_file(c: Ck, path: string) -> string is
+    let mut p: string = path
+    if !p.contains(".") is p = p + ".hl" end
+    if fs::exists(p) is return p end
+    if !p.starts_with("/") && fs::exists(c.script_dir + "/" + p) is return c.script_dir + "/" + p end
+    return ""
+end
+
+fn collect_file(c: Ck, file: string) is
+    if c.seen_files.has(file) is return end
+    c.seen_files.put(file, 1)
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(file))
+    if p.err != "" is
+        report(c, true, file + ": " + p.err)
+        return
+    end
+    let line: int = c.line
+    c.depth += 1
+    collect(c, p.nodes)
+    c.depth -= 1
+    c.line = line
+end
+
+;; pierwszy przebieg: funkcje, kanały, przypisywane nazwy i importy
+fn collect(c: Ck, nodes: [parser_ast::Node]) is
+    for n in nodes is
+        match n is
+            parser_ast::Node::SourceLine(l) => c.line = l
+            parser_ast::Node::FuncDef(name, params, body) => is
+                c.funcs.put(name, c.fns.len())
+                c.fns.push(Fn { params: params.len(), names: params, body: body, imported: c.depth > 0, name: name })
+                for p in params is def(c.all, p) end
+            end
+            parser_ast::Node::ArenaFuncDef(name, _, body) => is
+                c.funcs.put(name, c.fns.len())
+                c.fns.push(Fn { params: 0, names: [], body: body, imported: c.depth > 0, name: name })
+            end
+            parser_ast::Node::Channel(name) => c.channels.put(name, 1)
+            parser_ast::Node::Import(lib0, _) => is
+                let mut lib: string = str::trim(lib0)
+                if lib.starts_with("<") && lib.ends_with(">") is lib = str::slice(lib, 1, lib.len() - 1) end
+                if lib.starts_with("main/") || lib.starts_with("std/") || lib.starts_with("core/") is
+                    let name: string = str::slice(lib, lib.index_of("/") + 1, lib.len())
+                    let f: string = "/usr/lib/HackerOS/Hacker-Lang/main-libs/" + name + ".hl"
+                    if fs::exists(f) is collect_file(c, f)
+                    else is
+                        let names: [string] = lib_names(name)
+                        if names.len() == 0 is c.opaque = true end
+                        for v in names is
+                            def(c.all, v)
+                            def(c.imported, v)
+                        end
+                    end
+                else is
+                    c.opaque = true
+                end
+            end
+            parser_ast::Node::FileImport(path, _) => is
+                let f: string = ""
+                let mut found: string = f
+                if !path.contains("@") is found = resolve_import_file(c, path) end
+                if found != "" is collect_file(c, found)
+                else is
+                    c.opaque = true
+                    if !path.contains("@") is report(c, false, "nie znaleziono importowanego pliku `" + path + "` (sprawdzany z bieżącego katalogu)") end
+                end
+            end
+            parser_ast::Node::DirImport(path) => is
+                let f: string = path + "/imports.hl"
+                if !path.contains("@") && fs::exists(f) is collect_file(c, f)
+                else is c.opaque = true end
+            end
+            parser_ast::Node::QuickCall(name, args) => is
+                if name == "set" is def(c.all, first_word(args)) end
+            end
+            _ => ck_noop()
+        end
+        def(c.all, assigned(n))
+        if c.depth > 0 is def(c.imported, assigned(n)) end
+        for b in body_of(n) is collect(c, b) end
+    end
+end
+
+;; po wywołaniu funkcji widoczne są zmienne, które w niej powstają
+fn absorb(c: Ck, set: map::Map<string, int>, nodes: [parser_ast::Node], visited: map::Map<string, int>) is
+    for n in nodes is
+        def(set, assigned(n))
+        match n is
+            parser_ast::Node::FuncCall(name, _, _) => is
+                if c.funcs.has(name) && !visited.has(name) is
+                    visited.put(name, 1)
+                    absorb(c, set, c.fns[c.funcs.get(name).unwrap_or(0)].body, visited)
+                end
+            end
+            parser_ast::Node::Goroutine(_, _) => ck_noop()
+            _ => for b in body_of(n) is absorb(c, set, b, visited) end
+        end
+    end
+end
+
+struct Ctx is
+    pub in_loop: bool
+    pub in_func: bool
+    ;; nazwy funkcji zdefiniowanych do tego miejsca (tylko poza funkcjami)
+    pub ready: map::Map<string, int>
+    pub names: [string]
+end
+
+fn names_of(c: Ck) -> [string] is
+    let out: [string] = []
+    for n in builtin_names() is out.push(n) end
+    return out
+end
+
+fn child_set(set: map::Map<string, int>, ctx: Ctx) -> map::Map<string, int> is
+    return copy_set(set, ctx.names)
+end
+
+;; ciało funkcji widzi to, co wywołujący miał w chwili wywołania, plus parametry
+fn check_body(c: Ck, set: map::Map<string, int>, ctx: Ctx, name: string) is
+    if c.active.has(name) && c.active.get(name).unwrap_or(0) == 1 is return end
+    c.active.put(name, 1)
+    c.visited_fns.put(name, 1)
+    let f: Fn = c.fns[c.funcs.get(name).unwrap_or(0)]
+    let inner: map::Map<string, int> = copy_set(set, ctx.names)
+    for p in f.names is def(inner, p) end
+    let line: int = c.line
+    let frozen: bool = c.frozen
+    let context: string = c.context
+    if f.imported is c.frozen = true end
+    c.context = "w funkcji '" + name + "': "
+    walk(c, f.body, inner, Ctx { in_loop: false, in_func: true, ready: map::Map::new(), names: ctx.names })
+    c.line = line
+    c.frozen = frozen
+    c.context = context
+    c.active.put(name, 0)
+end
+
+fn check_call(c: Ck, set: map::Map<string, int>, ctx: Ctx, name: string, args: string) is
+    if !c.funcs.has(name) is
+        missing(c, "niezdefiniowana funkcja '" + name + "'")
+        return
+    end
+    if !ctx.in_func && !ctx.ready.has(name) is missing(c, "funkcja '" + name + "' jest wywołana przed definicją") end
+    let want: int = c.fns[c.funcs.get(name).unwrap_or(0)].params
+    let words: [string] = core_exec::split_args(args)
+    if words.len() != want is
+        report(c, true, "funkcja '" + name + "' przyjmuje " + to_string(want) + " argument(ów), podano " + to_string(words.len()))
+    end
+    for w in words is use_raw(c, set, w) end
+    check_body(c, set, ctx, name)
+    let visited: map::Map<string, int> = map::Map::new()
+    visited.put(name, 1)
+    absorb(c, set, c.fns[c.funcs.get(name).unwrap_or(0)].body, visited)
+end
+
+fn warn_ok(c: Ck, line: int) is
+    let now: int = c.line
+    if !c.frozen is c.line = line end
+    report(c, false, "`? ok` bez `? err`: porażka polecenia i tak zatrzyma skrypt — dodaj `? err` (może być pusty)")
+    c.line = now
+end
+
+fn walk(c: Ck, nodes: [parser_ast::Node], set: map::Map<string, int>, ctx: Ctx) is
+    ;; `? ok` po `|| true` jest zawsze prawdziwe
+    let mut forced: bool = false
+    ;; ostatnia instrukcja była poleceniem (ewentualnie już za blokiem `? ok`)
+    let mut pending: bool = false
+    let mut pending_line: int = 0
+    for n in nodes is
+        match n is
+            parser_ast::Node::SourceLine(_) => ck_noop()
+            parser_ast::Node::LineComment(_) => ck_noop()
+            parser_ast::Node::DocComment(_) => ck_noop()
+            parser_ast::Node::BlockComment(_) => ck_noop()
+            parser_ast::Node::Conditional(cond, _) => is
+                match cond is
+                    parser_ast::ConditionKind::CondErr => pending = false
+                    parser_ast::ConditionKind::CondOk => if pending && pending_line == 0 is pending_line = c.line end
+                    _ => ck_noop()
+                end
+            end
+            _ => is
+                if pending && pending_line > 0 is warn_ok(c, pending_line) end
+                pending = false
+                pending_line = 0
+                match n is
+                    parser_ast::Node::Command(raw, _, _) => pending = !raw.ends_with("|| true")
+                    parser_ast::Node::PipeToVar(raw, _, _) => pending = !raw.ends_with("|| true")
+                    parser_ast::Node::BuiltinCmd(raw) => pending = !raw.ends_with("|| true")
+                    parser_ast::Node::HshCommand(raw) => pending = !raw.ends_with("|| true")
+                    _ => ck_noop()
+                end
+            end
+        end
+        let mut cmd_raw: string = ""
+        match n is
+            parser_ast::Node::SourceLine(l) => is
+                if !c.frozen is c.line = l end
+                continue
+            end
+            parser_ast::Node::LineComment(_) => is
+                continue
+            end
+            parser_ast::Node::DocComment(_) => is
+                continue
+            end
+            parser_ast::Node::BlockComment(_) => is
+                continue
+            end
+            parser_ast::Node::Conditional(cond, body) => is
+                if forced is report(c, false, "`? ok` / `? err` po `|| true`: status jest zawsze 0 — usuń `|| true`") end
+                walk(c, body, set, ctx)
+                continue
+            end
+            parser_ast::Node::Print(p) => use_parts(c, set, p)
+            parser_ast::Node::VarRef(v) => if !known(c, set, v) is missing(c, "niezdefiniowana zmienna @" + v) end
+            parser_ast::Node::QuickCall(name, p) => is
+                use_parts(c, set, p)
+                if name == "set" is
+                    let w: string = first_word(p)
+                    if w != "" is def(set, w) end
+                end
+                ;; `::set @nazwa ...` tworzy zmienne, których nazw nie da się przewidzieć
+                if name == "set" && p.len() > 0 is
+                    match p[0] is
+                        parser_ast::StringPart::Literal(_) => ck_noop()
+                        _ => c.opaque = true
+                    end
+                end
+            end
+            parser_ast::Node::QuickPipeToVar(_, p, _) => use_parts(c, set, p)
+            parser_ast::Node::HackerOsApi(_, p) => use_parts(c, set, p)
+            parser_ast::Node::Command(raw, _, _) => cmd_raw = raw
+            parser_ast::Node::PipeToVar(raw, _, _) => cmd_raw = raw
+            parser_ast::Node::BuiltinCmd(raw) => cmd_raw = raw
+            parser_ast::Node::BuiltinPipeToVar(raw, _) => cmd_raw = raw
+            parser_ast::Node::HshCommand(raw) => cmd_raw = raw
+            parser_ast::Node::Background(raw) => use_raw(c, set, raw)
+            parser_ast::Node::VarDecl(_, _, v) => use_value(c, set, v)
+            parser_ast::Node::ListAppend(name, v) => is
+                if !known(c, set, name) is missing(c, "niezdefiniowana zmienna @" + name) end
+                use_value(c, set, v)
+            end
+            parser_ast::Node::Arithmetic(expr, _) => use_math(c, set, expr)
+            parser_ast::Node::Return(raw) => is
+                if !ctx.in_func is report(c, true, "`<-` poza funkcją") end
+                use_raw(c, set, raw)
+            end
+            parser_ast::Node::Break => if !ctx.in_loop is report(c, true, "`break` poza pętlą") end
+            parser_ast::Node::Continue => if !ctx.in_loop is report(c, true, "`continue` poza pętlą") end
+            parser_ast::Node::ForIn(v, iter, body) => is
+                use_parts(c, set, iter)
+                def(set, v)
+                absorb(c, set, body, map::Map::new())
+                walk(c, body, set, Ctx { in_loop: true, in_func: ctx.in_func, ready: ctx.ready, names: ctx.names })
+            end
+            parser_ast::Node::WhileLoop(cond, body) => is
+                absorb(c, set, body, map::Map::new())
+                use_raw(c, set, cond)
+                walk(c, body, set, Ctx { in_loop: true, in_func: ctx.in_func, ready: ctx.ready, names: ctx.names })
+            end
+            parser_ast::Node::RepeatN(_, body) => is
+                absorb(c, set, body, map::Map::new())
+                walk(c, body, set, Ctx { in_loop: true, in_func: ctx.in_func, ready: ctx.ready, names: ctx.names })
+            end
+            parser_ast::Node::If(arms) => for a in arms is
+                use_raw(c, set, a.cond)
+                walk(c, a.body, set, ctx)
+            end
+            parser_ast::Node::MatchExpr(p, arms) => is
+                use_parts(c, set, p)
+                for a in arms is walk(c, a.body, set, ctx) end
+            end
+            parser_ast::Node::Block(body) => walk(c, body, set, ctx)
+            parser_ast::Node::ExternDef(_, _, body) => walk(c, body, set, ctx)
+            ;; defer widzi zmienne z chwili rejestracji
+            parser_ast::Node::Defer(body) => walk(c, body, child_set(set, ctx), ctx)
+            parser_ast::Node::Goroutine(_, body) => walk(c, body, child_set(set, ctx), Ctx { in_loop: false, in_func: ctx.in_func, ready: ctx.ready, names: ctx.names })
+            parser_ast::Node::FuncDef(name, _, _) => ctx.ready.put(name, 1)
+            parser_ast::Node::ArenaFuncDef(name, _, _) => ctx.ready.put(name, 1)
+            parser_ast::Node::FuncCall(name, args, _) => check_call(c, set, ctx, name, args)
+            parser_ast::Node::ArenaFuncCall(name, args) => is
+                use_parts(c, set, args)
+                if !c.funcs.has(name) is missing(c, "niezdefiniowana funkcja '" + name + "'")
+                else is
+                    check_body(c, set, ctx, name)
+                    let visited: map::Map<string, int> = map::Map::new()
+                    visited.put(name, 1)
+                    absorb(c, set, c.fns[c.funcs.get(name).unwrap_or(0)].body, visited)
+                end
+            end
+            parser_ast::Node::ChannelOp(name, value, _) => is
+                if !c.channels.has(name) is missing(c, "niezadeklarowany kanał '" + name + "' (dodaj `:** " + name + "`)") end
+                use_raw(c, set, value)
+            end
+            parser_ast::Node::Import(_, _) => is
+                ;; biblioteki wywołują i ustawiają własne rzeczy
+                for k in c.funcs.keys() is ctx.ready.put(k, 1) end
+                for k in c.imported.keys() is def(set, k) end
+            end
+            parser_ast::Node::FileImport(path, _) => is
+                use_raw(c, set, path)
+                for k in c.funcs.keys() is ctx.ready.put(k, 1) end
+                for k in c.imported.keys() is def(set, k) end
+            end
+            parser_ast::Node::DirImport(path) => is
+                use_raw(c, set, path)
+                for k in c.funcs.keys() is ctx.ready.put(k, 1) end
+                for k in c.imported.keys() is def(set, k) end
+            end
+            _ => ck_noop()
+        end
+        if cmd_raw != "" is use_raw(c, set, cmd_raw) end
+        forced = cmd_raw.ends_with("|| true")
+        def(set, assigned(n))
+    end
+    if pending && pending_line > 0 is warn_ok(c, pending_line) end
+end
+
+pub fn analyze(nodes: [parser_ast::Node], script_dir: string) -> [Problem] is
+    let c: Ck = Ck {
+        funcs: map::Map::new(), fns: [], channels: map::Map::new(), all: map::Map::new(),
+        out: [], opaque: false, line: 0, script_dir: script_dir, seen_files: map::Map::new(), imported: map::Map::new(), depth: 0, active: map::Map::new(), visited_fns: map::Map::new(), frozen: false, soft: false, reported: map::Map::new(), context: ""
+    }
+    for n in builtin_names() is def(c.all, n) end
+    collect(c, nodes)
+    let names: [string] = []
+    for k in c.all.keys() is names.push(k) end
+    c.line = 0
+    let set: map::Map<string, int> = map::Map::new()
+    for n in builtin_names() is set.put(n, 1) end
+    let top: Ctx = Ctx { in_loop: false, in_func: false, ready: map::Map::new(), names: names }
+    walk(c, nodes, set, top)
+    ;; funkcje, których nikt tu nie woła: brakująca zmienna to tylko ostrzeżenie (może ją ustawić wywołujący)
+    c.soft = true
+    for f in c.fns is
+        if f.imported || c.visited_fns.has(f.name) is continue end
+        let inner: map::Map<string, int> = copy_set(c.all, names)
+        walk(c, f.body, inner, Ctx { in_loop: false, in_func: true, ready: map::Map::new(), names: names })
+    end
+    return c.out
+end
