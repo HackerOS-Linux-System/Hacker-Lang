@@ -9,6 +9,7 @@ use "std -> os" from "os"
 
 extern static [c] is
     fn system(cmd: string) -> int
+    fn fflush(stream: int) -> int
 end
 
 struct Run is
@@ -30,11 +31,13 @@ end
 
 ;; uruchom z odziedziczonym stdout/stderr, stdin=/dev/null
 pub fn run_inherit(cmd: string) -> int is
+    fflush(0)
     return exit_code_of(system(cmd + " < /dev/null"))
 end
 
 ;; uruchom z odziedziczonym stdin (np. skrypty interaktywne)
 pub fn run_tty(cmd: string) -> int is
+    fflush(0)
     return exit_code_of(system(cmd))
 end
 
@@ -69,6 +72,7 @@ pub fn mkdir_p(path: string) is
 end
 
 pub fn eprint(msg: string) is
+    fflush(0)
     system("printf '%s\\n' " + sq(msg) + " 1>&2")
 end
 
@@ -130,4 +134,18 @@ pub fn sort_strings(xs: [string]) -> [string] is
         out[i] = x
     end
     return out
+end
+
+;; liczba całkowita z tekstu (0 gdy niepoprawna)
+pub fn to_i(s0: string) -> int is
+    let s: string = str::trim(s0)
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c < 48 || c > 57 is return 0 end
+        n = n * 10 + (c - 48)
+        i += 1
+    end
+    return n
 end
