@@ -1,6 +1,6 @@
 [package]
 -> name        => hl
--> version     => 2.0.0
+-> version     => 1.0.0
 -> description => Hacker Lang (hl) — interpreter, kompilator bytecode i JIT (Cranelift) napisane w H#
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => MPL-2.0
@@ -21,7 +21,6 @@
 -> emit    => bin
 
 [dependencies]
-! kolory terminala, diagnostyki (miette-like), API archiwów .hlib i bindingi Cranelift (JIT) z bit.io
 -> colors => newest
 -> nidus => newest
 -> hlib => newest
@@ -34,7 +33,6 @@
 -> hl-jit => path ../jit
 -> hl-parser => path ../parser
 -> hl-shell => path ../shell
--> hl-syntax => path ../syntax
 
 [commands]
 -> check
