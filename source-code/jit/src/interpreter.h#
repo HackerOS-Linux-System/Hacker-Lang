@@ -8,7 +8,7 @@ use "std -> env" from "osenv"
 use "std -> conv" from "conv"
 mod parser_ast
 mod parser_parser
-mod parser_gen
+mod parser_meta
 mod core_env
 mod core_sys
 mod core_quick
@@ -54,9 +54,8 @@ fn sv(vm: Vm, name: string, v: jit_runtime::RVal) is
 end
 
 pub fn init_hl_vars(vm: Vm) is
-    sv(vm, "HL_VERSION", jit_runtime::v_str("gen 2"))
+    sv(vm, "HL_VERSION", jit_runtime::v_str("1.0"))
     sv(vm, "HL_OS", jit_runtime::v_str("HackerOS/Debian"))
-    sv(vm, "HL_GEN", jit_runtime::v_str(to_string(vm.m.gen)))
 end
 
 ;; ── komendy ──────────────────────────────────────────────────────────────────
@@ -86,7 +85,7 @@ fn special_cmd(vm: Vm, cmd: string, capture: bool) -> CmdRes is
         let rt: string = str::slice(rest, 0, p)
         let file: string = str::slice(rest, p + 1, rest.len())
         let env: core_env::Env = jit_runtime::to_env(vm.st)
-        let r: core_extern::ExtRes = core_extern::run_extern(file, parser_gen::runtime_from_str(rt), env)
+        let r: core_extern::ExtRes = core_extern::run_extern(file, parser_meta::runtime_from_str(rt), env)
         if r.fatal != "" is
             vm.err = r.fatal
             return CmdRes { code: 1, out: "" }
@@ -97,7 +96,7 @@ fn special_cmd(vm: Vm, cmd: string, capture: bool) -> CmdRes is
         let env: core_env::Env = jit_runtime::to_env(vm.st)
         let mut node: parser_ast::Node = parser_ast::Node::FileImport(str::trim(str::slice(cmd, 14, cmd.len())), "")
         if cmd.starts_with("__hl_dirimport__ ") is node = parser_ast::Node::DirImport(str::trim(str::slice(cmd, 17, cmd.len()))) end
-        let r: core_exec::ExecRes = core_exec::exec_node(node, env)
+        let r: core_exec::ExecRes = core_exec::exec_node(node, env, false)
         if r.fatal != "" is
             vm.err = r.fatal
             return CmdRes { code: 1, out: "" }
