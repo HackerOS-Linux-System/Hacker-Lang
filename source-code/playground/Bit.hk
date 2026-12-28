@@ -1,6 +1,6 @@
 [package]
 -> name        => hl-playground
--> version     => 2.0.0
+-> version     => 1.0.0
 -> description => Hacker Lang w przeglądarce — H# skompilowany do WebAssembly (biblioteka wasm z bit.io)
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => MPL-2.0
