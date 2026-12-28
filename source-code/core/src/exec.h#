@@ -3,11 +3,13 @@ using "2026"
 use "std -> strings" from "str"
 use "std -> fs" from "fs"
 use "std -> env" from "osenv"
+use "std -> os" from "os"
 use "std -> conv" from "conv"
 mod parser_ast
 mod parser_parser
-mod parser_gen
+mod parser_meta
 mod core_env
+mod core_proc
 mod core_sys
 mod core_arena
 mod core_quick
@@ -22,11 +24,13 @@ struct ExecRes is
     pub out: string
     pub has_out: bool
     pub fatal: string
+    pub flow: int       ;; 0 = dalej, 1 = break, 2 = continue, 3 = `<- wynik`
 end
 
-pub fn ex_ok() -> ExecRes is return ExecRes { code: 0, out: "", has_out: false, fatal: "" } end
-pub fn ex_code(c: int) -> ExecRes is return ExecRes { code: c, out: "", has_out: false, fatal: "" } end
-pub fn ex_fatal(msg: string) -> ExecRes is return ExecRes { code: 1, out: "", has_out: false, fatal: msg } end
+pub fn ex_ok() -> ExecRes is return ExecRes { code: 0, out: "", has_out: false, fatal: "", flow: 0 } end
+pub fn ex_code(c: int) -> ExecRes is return ExecRes { code: c, out: "", has_out: false, fatal: "", flow: 0 } end
+pub fn ex_fatal(msg: string) -> ExecRes is return ExecRes { code: 1, out: "", has_out: false, fatal: msg, flow: 0 } end
+fn ex_flow(f: int, value: string) -> ExecRes is return ExecRes { code: 0, out: value, has_out: f == 3, fatal: "", flow: f } end
 
 ;; ── wbudowane exit / test / cd ───────────────────────────────────────────────
 pub fn try_builtin_exit(cmd: string) -> int is
@@ -49,6 +53,15 @@ fn tokenize_test(s: string) -> [string] is
     let mut i: int = 0
     while i < s.len() is
         let c: int = byte_at(s, i)
+        if c == 92 && !in_sq && i + 1 < s.len() is
+            let d: int = byte_at(s, i + 1)
+            if !in_dq || d == 34 || d == 92 || d == 36 || d == 96 is
+                cur = cur + str_from_byte(d)
+                had_q = true
+                i += 2
+                continue
+            end
+        end
         if c == 39 && !in_dq is
             in_sq = !in_sq
             had_q = true
@@ -137,29 +150,58 @@ fn wrap_cmd(cmd: string, sudo: bool, isolated: bool) -> string is
     return inner
 end
 
-fn run_command(raw: string, sudo: bool, isolated: bool, interpolate: bool, env: core_env::Env, capture: bool) -> ExecRes is
-    let mut expanded: string = raw
-    if interpolate || raw.contains("@") is expanded = core_env::interpolate(env, raw) end
-    let trimmed: string = str::trim(expanded)
+fn leave_script(env: core_env::Env, code: int) is
+    core_proc::wait_all(env.procs)
+    run_defers(env, env.defers.base)
+    core_proc::flush()
+    core_proc::finish(env.procs)
+    exit(code)
+end
+
+;; czy poza cudzysłowami jest operator powłoki
+fn has_shell_ops(s: string) -> bool is
+    let mut in_sq: bool = false
+    let mut in_dq: bool = false
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if c == 39 && !in_dq is in_sq = !in_sq
+        elsif c == 34 && !in_sq is in_dq = !in_dq
+        elsif !in_sq && !in_dq && (c == 62 || c == 60 || c == 124 || c == 38) is return true
+        end
+        i += 1
+    end
+    return false
+end
+
+;; `raw` to kod skryptu; zmienne wstawiane są tu, bezpiecznie zacytowane
+fn run_command(raw: string, sudo: bool, isolated: bool, env: core_env::Env, capture: bool) -> ExecRes is
+    let trimmed: string = str::trim(core_env::shell_interpolate(env, raw))
     let ec: int = try_builtin_exit(trimmed)
-    if ec >= 0 is exit(ec) end
+    if ec >= 0 is leave_script(env, ec) end
     let tc: int = try_builtin_test(trimmed)
     if tc >= 0 is return ex_code(tc) end
     if trimmed == "cd" || trimmed.starts_with("cd ") is
-        let mut target: string = str::trim(str::slice(trimmed, 2, trimmed.len()))
-        if target == "" is
-            target = osenv::get("HOME")
-            if target == "" is return ex_fatal("cd: brak zmiennej środowiskowej HOME (potrzebna dla `cd` bez argumentu)") end
+        let words: [string] = tokenize_test(trimmed)
+        ;; `cd x && make` to zwykła komenda powłoki; samo `cd x` zmienia katalog skryptu
+        if words.len() <= 2 is
+            let mut target: string = ""
+            if words.len() == 2 is target = words[1] end
+            if target == "~" || target == "" is target = osenv::get("HOME") end
+            if target == "" is return ex_fatal("cd: brak zmiennej środowiskowej HOME") end
+            if !fs::is_dir(target) is
+                core_sys::eprint("cd: nie można przejść do '" + target + "'")
+                return ex_code(1)
+            end
+            fs::chdir(target)
+            return ex_ok()
         end
-        if !fs::is_dir(target) is return ex_fatal("cd: nie można przejść do '" + target + "'") end
-        fs::chdir(target)
-        return ex_ok()
     end
     if trimmed == "" is return ex_ok() end
     let full: string = wrap_cmd(trimmed, sudo, isolated)
     if capture is
         let r: core_sys::Run = core_sys::run_capture(full)
-        return ExecRes { code: r.code, out: r.out, has_out: true, fatal: "" }
+        return ExecRes { code: r.code, out: r.out, has_out: true, fatal: "", flow: 0 }
     end
     return ex_code(core_sys::run_inherit(full))
 end
@@ -178,20 +220,178 @@ end
 
 ;; ── główna pętla ─────────────────────────────────────────────────────────────
 pub fn exec_nodes(nodes: [parser_ast::Node], env: core_env::Env) -> ExecRes is
+    return exec_seq(nodes, env, false)
+end
+
+;; instrukcje, których niezerowy status zatrzymuje skrypt
+fn carries_status(n: parser_ast::Node) -> bool is
+    match n is
+        parser_ast::Node::Command(_, _, _) => return true
+        parser_ast::Node::PipeToVar(_, _, _) => return true
+        parser_ast::Node::BuiltinCmd(_) => return true
+        parser_ast::Node::BuiltinPipeToVar(_, _) => return true
+        parser_ast::Node::HshCommand(_) => return true
+        parser_ast::Node::HackerOsApi(_, _) => return true
+        parser_ast::Node::ExternDef(_, _, _) => return true
+        parser_ast::Node::FuncCall(_, _, _) => return true
+        parser_ast::Node::ArenaFuncCall(_, _) => return true
+        _ => return false
+    end
+    return false
+end
+
+fn is_status_check(n: parser_ast::Node) -> bool is
+    match n is
+        parser_ast::Node::Conditional(_, _) => return true
+        _ => return false
+    end
+    return false
+end
+
+;; czy po poleceniu (ewentualnie za blokami `? ok`) stoi `? err`
+fn has_err_check(nodes: [parser_ast::Node], from: int) -> bool is
+    let mut i: int = from
+    while i >= 0 is
+        match nodes[i] is
+            parser_ast::Node::Conditional(cond, _) => is
+                match cond is
+                    parser_ast::ConditionKind::CondErr => return true
+                    _ => write_no_op()
+                end
+            end
+            _ => return false
+        end
+        i = next_stmt(nodes, i + 1)
+    end
+    return false
+end
+
+;; następna instrukcja po `from` (bez komentarzy); -1 gdy nie ma
+fn next_stmt(nodes: [parser_ast::Node], from: int) -> int is
+    let mut i: int = from
+    while i < nodes.len() is
+        if !parser_ast::node_is_comment(nodes[i]) is return i end
+        i += 1
+    end
+    return -1
+end
+
+;; `tail` = ostatnia instrukcja skryptu/funkcji: jej status po prostu staje się wynikiem
+pub fn exec_seq(nodes: [parser_ast::Node], env: core_env::Env, tail: bool) -> ExecRes is
     let mut last: ExecRes = ex_ok()
-    for node in nodes is
-        let mut is_cond: bool = false
+    let mut i: int = 0
+    while i < nodes.len() is
+        let node: parser_ast::Node = nodes[i]
+        i += 1
         match node is
-            parser_ast::Node::Conditional(_, _) => is_cond = true
+            parser_ast::Node::SourceLine(n) => is
+                env.line = n
+                continue
+            end
             _ => write_no_op()
         end
+        if parser_ast::node_is_comment(node) is continue end
+        let nx: int = next_stmt(nodes, i)
         let prev: int = env.last_exit
-        let r: ExecRes = exec_node(node, env)
-        if r.fatal != "" is return r end
-        if is_cond is env.last_exit = prev else is env.last_exit = r.code end
+        let at_line: int = env.line
+        let missing: string = missing_var(node, env)
+        if missing != "" is return ex_fatal(at(at_line, "niezdefiniowana zmienna @" + missing)) end
+        let r: ExecRes = exec_node(node, env, tail && nx < 0)
+        if r.fatal != "" is
+            if r.fatal.starts_with("linia ") is return r end
+            return ExecRes { code: r.code, out: "", has_out: false, fatal: at(at_line, r.fatal), flow: 0 }
+        end
+        if r.flow != 0 is return r end
+        if is_status_check(node) is env.last_exit = prev else is env.last_exit = r.code end
         last = r
+        if r.code != 0 && carries_status(node) is
+            let handled: bool = has_err_check(nodes, nx)
+            if !handled && !(tail && nx < 0) is
+                return ExecRes { code: r.code, out: "", has_out: false, fatal: at(at_line, "polecenie zakończyło się kodem " + to_string(r.code) + " (obsłuż błąd przez `? err` albo dopisz `|| true`; sam `? ok` nie wystarcza)"), flow: 0 }
+            end
+        end
     end
     return last
+end
+
+fn at(line: int, msg: string) -> string is
+    if line <= 0 is return msg end
+    return "linia " + to_string(line) + ": " + msg
+end
+
+fn missing_in_items(env: core_env::Env, items: [parser_ast::VarValue]) -> string is
+    for it in items is
+        match it is
+            parser_ast::VarValue::VInterpolated(p) => is
+                let m: string = core_env::missing_in(env, p)
+                if m != "" is return m end
+            end
+            _ => write_no_op()
+        end
+    end
+    return ""
+end
+
+fn miss_raw(env: core_env::Env, raw: string) -> string is
+    if !raw.contains("@") is return "" end
+    return core_env::missing_in(env, parser_ast::parse_string_parts(raw))
+end
+
+;; zmienne użyte przez instrukcję — sprawdzane ZANIM cokolwiek się wykona
+fn missing_var(node: parser_ast::Node, env: core_env::Env) -> string is
+    match node is
+        parser_ast::Node::Print(p) => return core_env::missing_in(env, p)
+        parser_ast::Node::QuickCall(_, p) => return core_env::missing_in(env, p)
+        parser_ast::Node::QuickPipeToVar(_, p, _) => return core_env::missing_in(env, p)
+        parser_ast::Node::ArenaFuncCall(_, p) => return core_env::missing_in(env, p)
+        parser_ast::Node::HackerOsApi(_, p) => return core_env::missing_in(env, p)
+        parser_ast::Node::ForIn(_, p, _) => return core_env::missing_in(env, p)
+        parser_ast::Node::MatchExpr(p, _) => return core_env::missing_in(env, p)
+        parser_ast::Node::Command(raw, _, _) => return miss_raw(env, raw)
+        parser_ast::Node::PipeToVar(raw, _, _) => return miss_raw(env, raw)
+        parser_ast::Node::BuiltinCmd(raw) => return miss_raw(env, raw)
+        parser_ast::Node::BuiltinPipeToVar(raw, _) => return miss_raw(env, raw)
+        parser_ast::Node::HshCommand(raw) => return miss_raw(env, raw)
+        parser_ast::Node::Background(raw) => return miss_raw(env, raw)
+        parser_ast::Node::FileImport(raw, _) => return miss_raw(env, raw)
+        parser_ast::Node::DirImport(raw) => return miss_raw(env, raw)
+        parser_ast::Node::VarRef(name) => is
+            if !core_env::is_defined(env, name) is return name end
+            return ""
+        end
+        parser_ast::Node::ListAppend(_, v) => is
+            match v is
+                parser_ast::VarValue::VInterpolated(p) => return core_env::missing_in(env, p)
+                parser_ast::VarValue::VList(items) => return missing_in_items(env, items)
+                _ => return ""
+            end
+            return ""
+        end
+        parser_ast::Node::VarDecl(_, _, v) => is
+            match v is
+                parser_ast::VarValue::VList(items) => return missing_in_items(env, items)
+                parser_ast::VarValue::VInterpolated(p) => return core_env::missing_in(env, p)
+                parser_ast::VarValue::VCmdOutput(c) => return miss_raw(env, c)
+                _ => return ""
+            end
+            return ""
+        end
+        parser_ast::Node::Export(_, v) => is
+            match v is
+                parser_ast::ExportValue::ExpSingle(p) => return core_env::missing_in(env, p)
+                parser_ast::ExportValue::ExpList(items) => is
+                    for p in items is
+                        let m: string = core_env::missing_in(env, p)
+                        if m != "" is return m end
+                    end
+                    return ""
+                end
+            end
+            return ""
+        end
+        _ => return ""
+    end
+    return ""
 end
 
 fn write_no_op() is
@@ -201,17 +401,149 @@ fn clean_out(s: string) -> string is
     return core_sys::trim_nl(s)
 end
 
-pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
+;; elementy listy zostają całe; zwykły tekst dzieli się po białych znakach
+fn for_items(env: core_env::Env, parts: [parser_ast::StringPart]) -> [string] is
+    let out: [string] = []
+    let mut buf: string = ""
+    for part in parts is
+        let one: [parser_ast::StringPart] = [part]
+        let mut name: string = ""
+        match part is
+            parser_ast::StringPart::Var(v) => name = v
+            parser_ast::StringPart::DynVar(inner) => name = core_env::resolve_string_parts(env, inner)
+            _ => write_no_op()
+        end
+        let items: [string] = []
+        if name != "" && core_env::list_items(env, name, items) is
+            for w in str::split_whitespace(buf) is out.push(w) end
+            buf = ""
+            for it in items is out.push(it) end
+        else is
+            buf = buf + core_env::resolve_string_parts(env, one)
+        end
+    end
+    for w in str::split_whitespace(buf) is out.push(w) end
+    return out
+end
+
+;; `|> @x[]` zapisuje wynik jako listę linii
+fn store_output(env: core_env::Env, var: string, text: string) is
+    if !var.ends_with("[]") is
+        core_env::set_var(env, var, core_env::Value::VStr(text))
+        return
+    end
+    let items: [core_env::Value] = []
+    let body: string = core_sys::trim_nl(text)
+    if body != "" is
+        for l in str::split(body, "\n") is items.push(core_env::Value::VStr(l)) end
+    end
+    core_env::set_var(env, str::slice(var, 0, var.len() - 2), core_env::Value::VList(items))
+end
+
+;; wykonuje bloki `defer` dodane powyżej `mark`, od ostatniego; true gdy któryś zawiódł
+pub fn run_defers(env: core_env::Env, mark: int) -> bool is
+    let mut failed: bool = false
+    while env.defers.bodies.len() > mark is
+        let n: int = env.defers.bodies.len() - 1
+        let body: [parser_ast::Node] = env.defers.bodies[n]
+        let names: [string] = env.defers.names[n]
+        let vals: [core_env::Value] = env.defers.vals[n]
+        env.defers.bodies.pop()
+        env.defers.names.pop()
+        env.defers.vals.pop()
+        let child: core_env::Env = core_env::env_child(env)
+        let mut i: int = 0
+        while i < names.len() is
+            core_env::set_var(child, names[i], vals[i])
+            i += 1
+        end
+        let r: ExecRes = exec_seq(body, child, true)
+        core_proc::flush()
+        if r.fatal != "" is
+            core_sys::eprint("\x1b[31m[hl defer]\x1b[0m " + r.fatal)
+            failed = true
+        elsif r.code != 0 is
+            core_sys::eprint("\x1b[31m[hl defer]\x1b[0m polecenie zakończyło się kodem " + to_string(r.code))
+            failed = true
+        end
+    end
+    return failed
+end
+
+pub fn exec_node(node: parser_ast::Node, env: core_env::Env, tail: bool) -> ExecRes is
     match node is
         parser_ast::Node::LineComment(_) => return ex_ok()
         parser_ast::Node::DocComment(_) => return ex_ok()
         parser_ast::Node::BlockComment(_) => return ex_ok()
         parser_ast::Node::Print(parts) => is
             write(core_env::resolve_string_parts(env, parts))
+            core_proc::flush()
+            return ex_ok()
+        end
+        parser_ast::Node::SourceLine(n) => is
+            env.line = n
+            return ex_ok()
+        end
+        parser_ast::Node::Break => return ex_flow(1, "")
+        parser_ast::Node::Defer(body) => is
+            env.defers.bodies.push(body)
+            ;; zmienne zapamiętane teraz: w pętli każdy defer sprząta „swój” plik
+            let names: [string] = []
+            let vals: [core_env::Value] = []
+            let mut i: int = 0
+            while i < env.names.len() is
+                names.push(env.names[i])
+                vals.push(env.vals[i])
+                i += 1
+            end
+            env.defers.names.push(names)
+            env.defers.vals.push(vals)
+            return ex_ok()
+        end
+        parser_ast::Node::ListAppend(name, value) => is
+            let items: [core_env::Value] = []
+            if core_env::has_var(env, name) is
+                match core_env::get_var(env, name) is
+                    core_env::Value::VList(xs) => for x in xs is items.push(x) end
+                    _ => return ex_fatal("`+=` działa tylko na listach, a `" + name + "` nią nie jest")
+                end
+            else is
+                return ex_fatal("niezdefiniowana zmienna @" + name + " (pustą listę tworzy `% " + name + " = []`)")
+            end
+            match eval_var_value(value, env) is
+                core_env::Value::VList(xs) => for x in xs is items.push(x) end
+                v => items.push(v)
+            end
+            core_env::set_var(env, name, core_env::Value::VList(items))
+            return ex_ok()
+        end
+        parser_ast::Node::Continue => return ex_flow(2, "")
+        parser_ast::Node::Return(raw) => is
+            let ln: string = list_ref(env, raw)
+            if ln != "" is
+                core_env::set_var(env, "__ret_list", core_env::get_var(env, ln))
+                return ex_flow(3, core_env::resolve_name(env, ln))
+            end
+            let v: Operand = operand(raw, env)
+            if v.err != "" is return ex_fatal(v.err) end
+            return ex_flow(3, v.v)
+        end
+        parser_ast::Node::If(arms) => is
+            for arm in arms is
+                let mut take: bool = arm.cond == ""
+                if !take is
+                    let c: CondRes = eval_condition(arm.cond, env)
+                    if c.err != "" is return ex_fatal(c.err) end
+                    take = c.ok
+                end
+                if take is return exec_seq(arm.body, env, tail) end
+            end
             return ex_ok()
         end
         parser_ast::Node::BuiltinCmd(raw) => is
-            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::interpolate(env, raw), false)
+            ;; przekierowania i potoki obsługuje powłoka, wbudowane komendy ich nie znają
+            if has_shell_ops(raw) is return run_command(raw, false, false, env, false) end
+            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::shell_interpolate(env, raw), false)
             if r.err != "" is
                 core_sys::eprint("\x1b[31m[/>]\x1b[0m " + r.err)
                 return ex_code(1)
@@ -220,12 +552,17 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
             return ex_code(r.code)
         end
         parser_ast::Node::BuiltinPipeToVar(raw, var_name) => is
-            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::interpolate(env, raw), true)
+            if has_shell_ops(raw) is
+                let s: ExecRes = run_command(raw, false, false, env, true)
+                store_output(env, var_name, core_sys::trim_nl(s.out))
+                return ex_code(s.code)
+            end
+            let r: coreutils_lib::BuiltinRes = coreutils_lib::run_builtin(core_env::shell_interpolate(env, raw), true)
             if r.err != "" is
                 core_sys::eprint("\x1b[31m[/>]\x1b[0m " + r.err)
                 return ex_code(1)
             end
-            core_env::set_var(env, var_name, core_env::Value::VStr(clean_out(r.out)))
+            store_output(env, var_name, clean_out(r.out))
             env.last_exit = r.code
             return ex_code(r.code)
         end
@@ -250,11 +587,10 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
         parser_ast::Node::Command(raw, mode, _) => is
             let trimmed: string = str::trim(raw)
             let ec: int = try_builtin_exit(trimmed)
-            if ec >= 0 is exit(ec) end
+            if ec >= 0 is leave_script(env, ec) end
             if trimmed.starts_with("echo ") || trimmed == "echo" is return ex_fatal("'echo' jest zabroniony. Użyj '~>'.") end
             let mut sudo: bool = false
             let mut iso: bool = false
-            let mut interp: bool = false
             match mode is
                 parser_ast::CommandMode::Plain => write_no_op()
                 parser_ast::CommandMode::Sudo => sudo = true
@@ -263,26 +599,20 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
                     sudo = true
                     iso = true
                 end
-                parser_ast::CommandMode::WithVars => interp = true
-                parser_ast::CommandMode::WithVarsSudo => is
-                    sudo = true
-                    interp = true
-                end
-                parser_ast::CommandMode::WithVarsIsolated => is
-                    iso = true
-                    interp = true
-                end
-                parser_ast::CommandMode::Builtin => interp = true
+                parser_ast::CommandMode::WithVars => write_no_op()
+                parser_ast::CommandMode::WithVarsSudo => sudo = true
+                parser_ast::CommandMode::WithVarsIsolated => iso = true
+                parser_ast::CommandMode::Builtin => write_no_op()
             end
-            return run_command(raw, sudo, iso, interp, env, false)
+            return run_command(raw, sudo, iso, env, false)
         end
         parser_ast::Node::HshCommand(raw) => is
-            let e: string = str::trim(core_env::interpolate(env, raw))
+            let e: string = str::trim(core_env::shell_interpolate(env, raw))
             if !core_sys::is_installed("hsh") is return ex_fatal("hsh nie znaleziony: No such file or directory (os error 2)") end
             return ex_code(core_sys::run_tty("hsh -c " + core_sys::sq(e)))
         end
         parser_ast::Node::Background(raw) => is
-            let e: string = str::trim(core_env::interpolate(env, raw))
+            let e: string = str::trim(core_env::shell_interpolate(env, raw))
             let r: core_sys::Run = core_sys::run_capture("sh -c " + core_sys::sq(e) + " > /dev/null 2>&1 & echo $!")
             let pid: string = core_sys::trim_nl(r.out)
             core_env::set_var(env, "_bg_pid", core_env::Value::VNum(parser_ast::str_to_int_safe(pid) + 0.0))
@@ -294,11 +624,12 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
             let mut i: int = 0
             while i < count is
                 last = exec_nodes(body, env)
-                if last.fatal != "" is return last end
+                if last.fatal != "" || last.flow == 3 is return last end
                 env.last_exit = last.code
                 i += 1
+                if last.flow == 1 is break end
             end
-            return last
+            return ex_code(last.code)
         end
         parser_ast::Node::FileImport(path, detail) => is
             let expanded: string = core_env::interpolate(env, path)
@@ -333,25 +664,61 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
             return r
         end
         parser_ast::Node::Goroutine(name, body) => is
-            ;; H# 2026 nie ma wątków w `std`; goroutine wykonuje się w kopii środowiska (jak w wersji Rust,
-            ;; zmiany zmiennych nie wracają do rodzica), ale synchronicznie.
             let mut nm: string = name
-            if nm == "" is nm = "<goroutine>" end
-            let child: core_env::Env = core_env::env_child(env)
-            core_sys::eprint("\x1b[35m[hl :*] goroutine '" + nm + "' uruchomiona\x1b[0m")
-            exec_nodes(body, child)
+            if nm == "" is nm = "<anonimowa>" end
+            let pid: int = core_proc::spawn(env.procs, nm)
+            if pid < 0 is return ex_fatal("nie można uruchomić goroutine '" + nm + "'") end
+            if pid == 0 is
+                let me: int = os::pid()
+                env.defers.base = env.defers.bodies.len()
+                let r: ExecRes = exec_seq(body, env, true)
+                let mut code: int = r.code
+                if r.fatal != "" is
+                    core_sys::eprint("\x1b[31m[hl :* " + nm + "]\x1b[0m " + r.fatal)
+                    if code == 0 is code = 1 end
+                end
+                if run_defers(env, env.defers.base) && code == 0 is code = 1 end
+                if core_proc::wait_all(env.procs) && code == 0 is code = 1 end
+                core_proc::leave(env.procs, me, code)
+            end
             return ex_ok()
         end
         parser_ast::Node::Channel(name) => is
-            core_env::set_var(env, "__chan_" + name, core_env::Value::VStr(""))
+            core_proc::declare(env.procs, name)
             return ex_ok()
         end
-        parser_ast::Node::ChannelOp(name) => is
-            write(core_env::value_to_string(core_env::get_var(env, "__chan_" + name)))
+        parser_ast::Node::ChannelOp(name, value, target) => is
+            if !core_proc::exists(env.procs, name) is return ex_fatal("niezadeklarowany kanał '" + name + "' (dodaj `:** " + name + "`)") end
+            if value != "" is
+                let v: Operand = operand(value, env)
+                if v.err != "" is return ex_fatal(v.err) end
+                core_proc::send(env.procs, name, v.v)
+                return ex_ok()
+            end
+            if target == "" && env.procs.inside is
+                core_proc::send(env.procs, name, "")
+                return ex_ok()
+            end
+            let got: [string] = []
+            let e: string = core_proc::receive(env.procs, name, os::pid(), got)
+            if e != "" is return ex_fatal(e) end
+            if target != "" is core_env::set_var(env, target, core_env::Value::VStr(got[0]))
+            elsif got[0] != "" is write(got[0]) end
             return ex_ok()
         end
-        parser_ast::Node::VarDecl(name, _, value) => is
+        parser_ast::Node::VarDecl(name, typ, value) => is
+            match value is
+                parser_ast::VarValue::VArithmetic(expr) => is
+                    let a: Arith = arith_eval(expr, env)
+                    if a.err != "" is return ex_fatal(a.err) end
+                    core_env::set_var(env, name, core_env::Value::VNum(a.v))
+                    return ex_ok()
+                end
+                _ => write_no_op()
+            end
             let v: core_env::Value = eval_var_value(value, env)
+            let bad: string = type_error(typ, core_env::value_to_string(v))
+            if bad != "" is return ex_fatal("zmienna " + name + ": " + bad) end
             core_env::set_var(env, name, v)
             return ex_ok()
         end
@@ -366,9 +733,17 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
             return ex_ok()
         end
         parser_ast::Node::ExternDef(file, rt, body) => is
-            let b: ExecRes = exec_nodes(body, env)
+            let an: [string] = []
+            let av: [core_env::Value] = []
+            let en: [string] = []
+            let ev: [core_env::Value] = []
+            core_env::save_prefix(env, "_arg_", an, av)
+            core_env::save_prefix(env, "_env_", en, ev)
+            let b: ExecRes = exec_seq(body, env, false)
             if b.fatal != "" is return b end
             let r: core_extern::ExtRes = core_extern::run_extern(file, rt, env)
+            core_env::restore_prefix(env, "_arg_", an, av)
+            core_env::restore_prefix(env, "_env_", en, ev)
             if r.fatal != "" is return ex_fatal(r.fatal) end
             core_env::set_var(env, "_extern_result", core_env::Value::VStr(""))
             core_env::set_var(env, "_extern_exit", core_env::Value::VNum(r.code + 0.0))
@@ -386,48 +761,43 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
             if e != "" is return ex_fatal(e) end
             return ex_ok()
         end
-        parser_ast::Node::FuncDef(name, body) => is
-            core_env::define_function(env, name, body)
+        parser_ast::Node::FuncDef(name, params, body) => is
+            core_env::define_function(env, name, params, body)
             return ex_ok()
         end
-        parser_ast::Node::FuncCall(name) => is
-            if !core_env::has_function(env, name) is return ex_fatal("Niezdefiniowana funkcja: '" + name + "'") end
-            if env.depth >= 512 is return ex_fatal("Przekroczono maksymalną głębokość wywołań (512): '" + name + "'") end
-            env.depth += 1
-            let r = exec_nodes(core_env::get_function(env, name), env)
-            env.depth -= 1
-            return r
-        end
+        parser_ast::Node::FuncCall(name, args, target) => return call_function(name, args, target, env)
         parser_ast::Node::Conditional(cond, body) => is
             let mut run: bool = false
             match cond is
                 parser_ast::ConditionKind::CondOk => run = env.last_exit == 0
                 parser_ast::ConditionKind::CondErr => run = env.last_exit != 0
             end
-            if run is return exec_nodes(body, env) end
+            if run is return exec_seq(body, env, tail) end
             return ex_ok()
         end
         parser_ast::Node::ForIn(var, iterable, body) => is
-            let iter_str: string = core_env::resolve_string_parts(env, iterable)
             let mut last: ExecRes = ex_ok()
-            for item in str::split_whitespace(iter_str) is
+            for item in for_items(env, iterable) is
                 core_env::set_var(env, var, core_env::Value::VStr(item))
                 last = exec_nodes(body, env)
-                if last.fatal != "" is return last end
+                if last.fatal != "" || last.flow == 3 is return last end
                 env.last_exit = last.code
+                if last.flow == 1 is break end
             end
-            return last
+            return ex_code(last.code)
         end
         parser_ast::Node::WhileLoop(cond, body) => is
             let mut iterations: int = 0
             while true is
                 if iterations >= 1000000 is return ex_fatal("Pętla while: przekroczono limit 1000000 iteracji") end
                 iterations += 1
-                let cs: string = core_env::resolve_string_parts(env, cond)
-                if !eval_condition(cs, env) is break end
+                let c: CondRes = eval_condition(cond, env)
+                if c.err != "" is return ex_fatal(c.err) end
+                if !c.ok is break end
                 let r: ExecRes = exec_nodes(body, env)
-                if r.fatal != "" is return r end
+                if r.fatal != "" || r.flow == 3 is return r end
                 env.last_exit = r.code
+                if r.flow == 1 is break end
             end
             return ex_ok()
         end
@@ -440,25 +810,22 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
                 if pattern == "*" is
                     wildcard = i
                 elsif pattern == subj || core_env::interpolate(env, pattern) == subj is
-                    let r: ExecRes = exec_nodes(arms[i].body, env)
-                    if r.fatal != "" is return r end
-                    return ex_ok()
+                    return exec_seq(arms[i].body, env, tail)
                 end
                 i += 1
             end
             if wildcard >= 0 is
-                let r: ExecRes = exec_nodes(arms[wildcard].body, env)
-                if r.fatal != "" is return r end
+                return exec_seq(arms[wildcard].body, env, tail)
             end
             return ex_ok()
         end
         parser_ast::Node::Arithmetic(expr, assign) => is
-            let expanded: string = core_env::interpolate(env, expr)
-            let result: string = arith_eval(expanded)
+            let a: Arith = arith_eval(expr, env)
+            if a.err != "" is return ex_fatal(a.err) end
             if assign != "" is
-                core_env::set_var(env, assign, core_env::Value::VStr(result))
+                core_env::set_var(env, assign, core_env::Value::VNum(a.v))
             else is
-                write(result)
+                write(core_env::num_to_string(a.v))
             end
             return ex_ok()
         end
@@ -476,20 +843,21 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env) -> ExecRes is
                 parser_ast::CommandMode::WithVarsIsolated => iso = true
                 _ => write_no_op()
             end
-            let r: ExecRes = run_command(command, sudo, iso, true, env, true)
+            let r: ExecRes = run_command(command, sudo, iso, env, true)
             if r.fatal != "" is return r end
-            core_env::set_var(env, var_name, core_env::Value::VStr(str::trim(r.out)))
+            store_output(env, var_name, str::trim(r.out))
             return ex_code(r.code)
         end
         parser_ast::Node::HackerOsApi(tool, args) => is
-            let a: string = str::trim(core_env::resolve_string_parts(env, args))
+            let a: string = str::trim(core_env::shell_parts(env, args))
             if !core_sys::is_installed(tool.binary) is
                 core_sys::eprint("\x1b[33m[hl ||]\x1b[0m Narzędzie '" + tool.binary + "' nie jest zainstalowane.")
                 return ex_code(127)
             end
             let mut cmd: string = tool.binary
             if a != "" is cmd = tool.binary + " " + a end
-            return run_command(cmd, false, false, false, env, false)
+            let r: int = core_sys::run_inherit(wrap_cmd(cmd, false, false))
+            return ex_code(r)
         end
         parser_ast::Node::Block(nodes) => return exec_nodes(nodes, env)
     end
@@ -507,7 +875,7 @@ fn exec_arena_call(name: string, args: [parser_ast::StringPart], env: core_env::
     core_env::set_var(child, "_arena_args", core_env::Value::VStr(resolved))
     core_env::set_var(child, "_arena_name", core_env::Value::VStr(name))
     core_env::set_var(child, "_arena_size", core_env::Value::VNum(size + 0.0))
-    let r: ExecRes = exec_nodes(body, child)
+    let r: ExecRes = exec_seq(body, child, true)
     if r.fatal != "" is return r end
     let mut k: int = 0
     while k < child.names.len() is
@@ -521,7 +889,141 @@ fn exec_arena_call(name: string, args: [parser_ast::StringPart], env: core_env::
     end
     env.last_exit = child.last_exit
     if osenv::get("HL_DEBUG") == "1" is core_sys::eprint("[arena] ::" + name + "  " + core_arena::arena_stats(ctx)) end
-    return r
+    return ex_code(r.code)
+end
+
+;; ── wartości pojedyncze: 'dosłownie', "z @zmiennymi", $( wyrażenie ), @zmienna ──
+struct Operand is
+    pub v: string
+    pub err: string
+end
+
+fn operand(raw: string, env: core_env::Env) -> Operand is
+    let t: string = str::trim(raw)
+    if t.len() >= 2 && t.starts_with("'") && t.ends_with("'") is return Operand { v: str::slice(t, 1, t.len() - 1), err: "" } end
+    if t.starts_with("$(") && t.ends_with(")") is
+        let a: Arith = arith_eval(str::slice(t, 2, t.len() - 1), env)
+        if a.err != "" is return Operand { v: "", err: a.err } end
+        return Operand { v: core_env::num_to_string(a.v), err: "" }
+    end
+    let mut body: string = t
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") is body = str::slice(t, 1, t.len() - 1) end
+    let parts: [parser_ast::StringPart] = parser_ast::parse_string_parts(body)
+    let m: string = core_env::missing_in(env, parts)
+    if m != "" is return Operand { v: "", err: "niezdefiniowana zmienna @" + m } end
+    return Operand { v: core_env::resolve_string_parts(env, parts), err: "" }
+end
+
+;; podział na słowa: cudzysłowy i $( ) trzymają słowo razem
+pub fn split_args(s: string) -> [string] is
+    let mut out: [string] = []
+    let mut cur: string = ""
+    let mut quote: int = 0
+    let mut depth: int = 0
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        if quote != 0 is
+            if c == quote is quote = 0 end
+        elsif c == 34 || c == 39 is quote = c
+        elsif c == 40 is depth += 1
+        elsif c == 41 is depth -= 1
+        end
+        if (c == 32 || c == 9) && quote == 0 && depth <= 0 is
+            if cur != "" is out.push(cur) end
+            cur = ""
+        else is
+            cur = cur + str_from_byte(c)
+        end
+        i += 1
+    end
+    if cur != "" is out.push(cur) end
+    return out
+end
+
+;; nazwa zmiennej, gdy `word` to dokładnie `@lista`; inaczej ""
+fn list_ref(env: core_env::Env, word: string) -> string is
+    let t: string = str::trim(word)
+    if t.len() < 2 || !t.starts_with("@") is return "" end
+    let name: string = str::slice(t, 1, t.len())
+    let items: [string] = []
+    if core_env::list_items(env, name, items) is return name end
+    return ""
+end
+
+fn call_function(name: string, args: string, target: string, env: core_env::Env) -> ExecRes is
+    if !core_env::has_function(env, name) is return ex_fatal("Niezdefiniowana funkcja: '" + name + "'") end
+    if env.depth >= 512 is return ex_fatal("Przekroczono maksymalną głębokość wywołań (512): '" + name + "'") end
+    let params: [string] = core_env::get_params(env, name)
+    let words: [string] = split_args(args)
+    if words.len() != params.len() is
+        return ex_fatal("funkcja '" + name + "' przyjmuje " + to_string(params.len()) + " argument(ów), podano " + to_string(words.len()))
+    end
+    let mut values: [core_env::Value] = []
+    for w in words is
+        let ln: string = list_ref(env, w)
+        if ln != "" is
+            values.push(core_env::get_var(env, ln))
+        else is
+            let o: Operand = operand(w, env)
+            if o.err != "" is return ex_fatal(o.err) end
+            values.push(core_env::Value::VStr(o.v))
+        end
+    end
+    ;; parametry są lokalne: po wywołaniu wracają poprzednie wartości
+    let mut saved: [core_env::Value] = []
+    let mut k: int = 0
+    while k < params.len() is
+        saved.push(core_env::get_var(env, params[k]))
+        core_env::set_var(env, params[k], values[k])
+        k += 1
+    end
+    let caller_line: int = env.line
+    env.depth += 1
+    core_env::remove_var(env, "__ret_list")
+    let mark: int = env.defers.bodies.len()
+    let r: ExecRes = exec_seq(core_env::get_function(env, name), env, true)
+    let defer_failed: bool = run_defers(env, mark)
+    env.depth -= 1
+    env.line = caller_line
+    k = 0
+    while k < params.len() is
+        core_env::set_var(env, params[k], saved[k])
+        k += 1
+    end
+    if r.fatal != "" is return r end
+    if r.flow == 1 || r.flow == 2 is return ex_fatal("`break`/`continue` poza pętlą w funkcji '" + name + "'") end
+    if target != "" is
+        if r.flow != 3 is
+            if r.code != 0 is return ex_code(r.code) end
+            return ex_fatal("funkcja '" + name + "' nie zwróciła wyniku (`<- wartość`)")
+        end
+        if core_env::has_var(env, "__ret_list") && !target.ends_with("[]") is
+            core_env::set_var(env, target, core_env::get_var(env, "__ret_list"))
+        else is
+            store_output(env, target, r.out)
+        end
+    end
+    core_env::remove_var(env, "__ret_list")
+    if defer_failed is return ex_code(1) end
+    if r.flow == 3 is return ex_ok() end
+    return ex_code(r.code)
+end
+
+fn type_error(typ: parser_ast::VarType, v: string) -> string is
+    match typ is
+        parser_ast::VarType::TInt => is
+            if !parser_ast::is_int_str(v) is return "`" + v + "` nie jest liczbą całkowitą (int)" end
+        end
+        parser_ast::VarType::TFloat => is
+            if !parser_ast::is_float_str(v) is return "`" + v + "` nie jest liczbą (float)" end
+        end
+        parser_ast::VarType::TBool => is
+            if v != "true" && v != "false" is return "`" + v + "` nie jest wartością bool (true/false)" end
+        end
+        _ => write_no_op()
+    end
+    return ""
 end
 
 fn eval_var_value(value: parser_ast::VarValue, env: core_env::Env) -> core_env::Value is
@@ -531,22 +1033,27 @@ fn eval_var_value(value: parser_ast::VarValue, env: core_env::Env) -> core_env::
         parser_ast::VarValue::VFloat(n) => return core_env::Value::VNum(n)
         parser_ast::VarValue::VNumber(n) => return core_env::Value::VNum(n)
         parser_ast::VarValue::VBool(b) => return core_env::Value::VBool(b)
-        parser_ast::VarValue::VInterpolated(p) => return core_env::Value::VStr(core_env::resolve_string_parts(env, p))
+        parser_ast::VarValue::VInterpolated(p) => is
+            ;; `% b = @a` kopiuje listę jako listę
+            if p.len() == 1 is
+                match p[0] is
+                    parser_ast::StringPart::Var(n) => if core_env::has_var(env, n) is return core_env::get_var(env, n) end
+                    _ => write_no_op()
+                end
+            end
+            return core_env::Value::VStr(core_env::resolve_string_parts(env, p))
+        end
         parser_ast::VarValue::VCmdOutput(cmd) => is
-            let r: ExecRes = run_command(cmd, false, false, true, env, true)
+            let r: ExecRes = run_command(cmd, false, false, env, true)
             return core_env::Value::VStr(str::trim(r.out))
         end
-        parser_ast::VarValue::VArithmetic(expr) => return core_env::Value::VStr(arith_eval(core_env::interpolate(env, expr)))
+        parser_ast::VarValue::VArithmetic(_) => return core_env::Value::VNil
         parser_ast::VarValue::VList(items) => is
-            let mut xs: [core_env::Value] = []
-            for v in items is
-                match v is
-                    parser_ast::VarValue::VString(s) => xs.push(core_env::Value::VStr(s))
-                    parser_ast::VarValue::VInt(n) => xs.push(core_env::Value::VNum(n + 0.0))
-                    parser_ast::VarValue::VFloat(n) => xs.push(core_env::Value::VNum(n))
-                    parser_ast::VarValue::VNumber(n) => xs.push(core_env::Value::VNum(n))
-                    parser_ast::VarValue::VBool(b) => xs.push(core_env::Value::VBool(b))
-                    _ => xs.push(core_env::Value::VNil)
+            let xs: [core_env::Value] = []
+            for it in items is
+                match eval_var_value(it, env) is
+                    core_env::Value::VList(inner) => for x in inner is xs.push(x) end
+                    v => xs.push(v)
                 end
             end
             return core_env::Value::VList(xs)
@@ -556,176 +1063,228 @@ fn eval_var_value(value: parser_ast::VarValue, env: core_env::Env) -> core_env::
     return core_env::Value::VNil
 end
 
-;; ── arytmetyka ───────────────────────────────────────────────────────────────
-struct Num is
-    pub ok: bool
+;; ── arytmetyka: + - * / % ** i nawiasy; każdy problem jest błędem ─────────────
+struct Arith is
     pub v: f64
+    pub err: string
 end
 
-fn nbad() -> Num is return Num { ok: false, v: 0.0 } end
-fn nval(v: f64) -> Num is return Num { ok: true, v: v } end
-
-pub fn arith_eval(expr: string) -> string is
-    let e: string = str::trim(expr)
-    if e == "" is return "0" end
-    let r: Num = eval_additive(e)
-    if r.ok is return core_env::num_to_string(r.v) end
-    ;; fallback: powłoka $(( ))
-    let out: core_sys::Run = core_sys::run_capture("sh -c " + core_sys::sq("echo $(( " + e + " ))"))
-    let s: string = str::trim(out.out)
-    if out.code == 0 && s != "" && (s != "0" || e == "0") is return s end
-    return "0"
+struct Ax is
+    pub s: string
+    pub p: int
+    pub err: string
 end
 
-fn eval_additive(s: string) -> Num is
+fn ax_fail(x: Ax, msg: string) -> f64 is
+    if x.err == "" is x.err = msg + " w `$(" + x.s + ")`" end
+    return 0.0
+end
+
+fn ax_peek(x: Ax) -> int is
+    while x.p < x.s.len() && (byte_at(x.s, x.p) == 32 || byte_at(x.s, x.p) == 9) is x.p += 1 end
+    if x.p >= x.s.len() is return -1 end
+    return byte_at(x.s, x.p)
+end
+
+fn is_word_byte(c: int) -> bool is
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128
+end
+
+fn ax_atom(x: Ax, env: core_env::Env) -> f64 is
+    let c: int = ax_peek(x)
+    if c == 45 is
+        x.p += 1
+        return 0.0 - ax_atom(x, env)
+    end
+    if c == 43 is
+        x.p += 1
+        return ax_atom(x, env)
+    end
+    if c == 40 is
+        x.p += 1
+        let v: f64 = ax_sum(x, env)
+        if ax_peek(x) != 41 is return ax_fail(x, "brak `)`") end
+        x.p += 1
+        return v
+    end
+    let start: int = x.p
+    if c == 64 is
+        while x.p < x.s.len() && (byte_at(x.s, x.p) == 64 || is_word_byte(byte_at(x.s, x.p))) is x.p += 1 end
+        if x.p < x.s.len() && byte_at(x.s, x.p) == 123 is
+            while x.p < x.s.len() && byte_at(x.s, x.p) != 125 is x.p += 1 end
+            x.p += 1
+        end
+        let word: string = str::slice(x.s, start, x.p)
+        let parts: [parser_ast::StringPart] = parser_ast::parse_string_parts(word)
+        let m: string = core_env::missing_in(env, parts)
+        if m != "" is return ax_fail(x, "niezdefiniowana zmienna @" + m) end
+        let val: string = str::trim(core_env::resolve_string_parts(env, parts))
+        if !parser_ast::is_float_str(val) is return ax_fail(x, word + " = `" + val + "` nie jest liczbą") end
+        return conv::str_to_float(val)
+    end
+    while x.p < x.s.len() && (is_word_byte(byte_at(x.s, x.p)) || byte_at(x.s, x.p) == 46) is x.p += 1 end
+    let num: string = str::slice(x.s, start, x.p)
+    if num == "" || !parser_ast::is_float_str(num) is return ax_fail(x, "oczekiwano liczby lub @zmiennej") end
+    return conv::str_to_float(num)
+end
+
+fn ax_pow(x: Ax, env: core_env::Env) -> f64 is
+    let base: f64 = ax_atom(x, env)
+    if ax_peek(x) == 42 && x.p + 1 < x.s.len() && byte_at(x.s, x.p + 1) == 42 is
+        x.p += 2
+        let e: f64 = ax_pow(x, env)
+        let n: int = conv::float_to_int(e)
+        if n + 0.0 != e || n < 0 || n > 1024 is return ax_fail(x, "wykładnik musi być liczbą całkowitą 0..1024") end
+        let mut r: f64 = 1.0
+        let mut i: int = 0
+        while i < n is
+            r = r * base
+            i += 1
+        end
+        return r
+    end
+    return base
+end
+
+fn ax_term(x: Ax, env: core_env::Env) -> f64 is
+    let mut v: f64 = ax_pow(x, env)
+    while x.err == "" is
+        let c: int = ax_peek(x)
+        if c != 42 && c != 47 && c != 37 is break end
+        x.p += 1
+        let r: f64 = ax_pow(x, env)
+        if x.err != "" is break end
+        if c == 42 is v = v * r
+        elsif r == 0.0 is return ax_fail(x, "dzielenie przez zero")
+        elsif c == 47 is v = v / r
+        else is
+            let a: int = conv::float_to_int(v)
+            let b: int = conv::float_to_int(r)
+            if a + 0.0 != v || b + 0.0 != r is return ax_fail(x, "`%` działa tylko na liczbach całkowitych") end
+            v = (a % b) + 0.0
+        end
+    end
+    return v
+end
+
+fn ax_sum(x: Ax, env: core_env::Env) -> f64 is
+    let mut v: f64 = ax_term(x, env)
+    while x.err == "" is
+        let c: int = ax_peek(x)
+        if c != 43 && c != 45 is break end
+        x.p += 1
+        let r: f64 = ax_term(x, env)
+        if c == 43 is v = v + r else is v = v - r end
+    end
+    return v
+end
+
+fn is_word_start(c: int) -> bool is
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 || c == 46
+end
+
+pub fn arith_eval(expr: string, env: core_env::Env) -> Arith is
+    let x: Ax = Ax { s: str::trim(expr), p: 0, err: "" }
+    let v: f64 = ax_sum(x, env)
+    if x.err == "" && ax_peek(x) != -1 is ax_fail(x, "nieoczekiwany znak `" + str::slice(x.s, x.p, x.p + 1) + "`") end
+    let mut err: string = x.err
+    let t: string = str::trim(expr)
+    if err != "" && t != "" && is_word_start(byte_at(t, 0)) is
+        err = err + " — `$( )` liczy tylko arytmetykę; wynik komendy pobierz przez `> komenda |> @zmienna`"
+    end
+    return Arith { v: v, err: err }
+end
+
+;; ── warunki (`?`, `?|`, `?~`): == != < <= > >= , !, &&, || ───────────────────
+struct CondRes is
+    pub ok: bool
+    pub err: string
+end
+
+;; pozycja `op` poza cudzysłowami i $( ); -1 gdy brak
+fn find_outside(s: string, op: string) -> int is
+    let mut quote: int = 0
     let mut depth: int = 0
-    let mut pos: int = -1
-    let mut op: int = 0
-    let mut i: int = s.len() - 1
-    while i >= 0 is
-        let c: int = byte_at(s, i)
-        if c == 41 is depth += 1
-        elsif c == 40 is depth -= 1
-        elsif c == 43 && depth == 0 && i > 0 is
-            pos = i
-            op = 43
-            break
-        elsif c == 45 && depth == 0 && i > 0 && byte_at(s, i - 1) != 42 && byte_at(s, i - 1) != 47 is
-            pos = i
-            op = 45
-            break
-        end
-        i -= 1
-    end
-    if pos >= 0 is
-        let l: Num = eval_multiplicative(str::trim(str::slice(s, 0, pos)))
-        if !l.ok is return nbad() end
-        let r: Num = eval_multiplicative(str::trim(str::slice(s, pos + 1, s.len())))
-        if !r.ok is return nbad() end
-        if op == 43 is return nval(l.v + r.v) end
-        return nval(l.v - r.v)
-    end
-    return eval_multiplicative(s)
-end
-
-fn eval_multiplicative(s: string) -> Num is
-    let mut depth: int = 0
-    let mut pos: int = -1
-    let mut op: int = 0
-    let mut i: int = s.len() - 1
-    while i >= 0 is
-        let c: int = byte_at(s, i)
-        if c == 41 is depth += 1
-        elsif c == 40 is depth -= 1
-        elsif c == 42 && depth == 0 && i + 1 < s.len() && byte_at(s, i + 1) != 42 is
-            pos = i
-            op = 42
-            break
-        elsif c == 47 && depth == 0 is
-            pos = i
-            op = 47
-            break
-        elsif c == 37 && depth == 0 is
-            pos = i
-            op = 37
-            break
-        end
-        i -= 1
-    end
-    if pos >= 0 is
-        let l: Num = eval_unary(str::trim(str::slice(s, 0, pos)))
-        if !l.ok is return nbad() end
-        let r: Num = eval_unary(str::trim(str::slice(s, pos + 1, s.len())))
-        if !r.ok is return nbad() end
-        if op == 42 is return nval(l.v * r.v) end
-        if op == 47 is
-            if r.v == 0.0 is return nval(0.0) end
-            return nval(l.v / r.v)
-        end
-        if r.v == 0.0 is return nval(0.0) end
-        let a: int = conv::float_to_int(l.v)
-        let b: int = conv::float_to_int(r.v)
-        return nval((a % b) + 0.0)
-    end
-    return eval_unary(s)
-end
-
-fn eval_unary(s0: string) -> Num is
-    let s: string = str::trim(s0)
-    if s.starts_with("-") is
-        let a: Num = eval_atom(str::trim(str::slice(s, 1, s.len())))
-        if !a.ok is return nbad() end
-        return nval(0.0 - a.v)
-    end
-    return eval_atom(s)
-end
-
-fn eval_atom(s0: string) -> Num is
-    let s: string = str::trim(s0)
-    if s == "" is return nbad() end
-    if s.starts_with("(") && s.ends_with(")") is return eval_additive(str::trim(str::slice(s, 1, s.len() - 1))) end
-    if parser_ast::is_float_str(s) is return nval(conv::str_to_float(s)) end
-    return nbad()
-end
-
-;; ── warunki pętli ?~ ─────────────────────────────────────────────────────────
-fn find_operator(s: string, op: string) -> int is
     let mut i: int = 0
     while i + op.len() <= s.len() is
-        if str::slice(s, i, i + op.len()) == op is
-            let mut ok: bool = true
-            if op == ">" || op == "<" is ok = i + 1 >= s.len() || byte_at(s, i + 1) != 61 end
-            if ok is return i end
+        let c: int = byte_at(s, i)
+        if quote != 0 is
+            if c == quote is quote = 0 end
+        elsif c == 34 || c == 39 is quote = c
+        elsif c == 40 is depth += 1
+        elsif c == 41 is depth -= 1
+        elsif depth == 0 && str::slice(s, i, i + op.len()) == op is return i
         end
         i += 1
     end
     return -1
 end
 
-fn fl(s: string) -> f64 is
-    if parser_ast::is_float_str(s) is return conv::str_to_float(s) end
-    return 0.0
+fn cond_value(raw: string, env: core_env::Env) -> Operand is
+    let t: string = str::trim(raw)
+    if t == "" is return Operand { v: "", err: "brak wartości w warunku" } end
+    if split_args(t).len() != 1 is return Operand { v: "", err: "niezrozumiały warunek `" + t + "` (napisy ze spacjami weź w cudzysłów)" } end
+    return operand(t, env)
 end
 
-fn strip_dq(s: string) -> string is
-    let mut t: string = s
-    while t.starts_with("\"") is t = str::slice(t, 1, t.len()) end
-    while t.ends_with("\"") is t = str::slice(t, 0, t.len() - 1) end
-    return t
-end
-
-fn eval_condition(cond0: string, env: core_env::Env) -> bool is
-    let cond: string = str::trim(core_env::interpolate(env, cond0))
-    if cond == "" is return false end
-    if cond == "true" is return true end
-    if cond == "false" is return false end
+fn eval_condition(cond0: string, env: core_env::Env) -> CondRes is
+    let cond: string = str::trim(cond0)
+    let or_at: int = find_outside(cond, "||")
+    let and_at: int = find_outside(cond, "&&")
+    let mut at_: int = or_at
+    if at_ < 0 is at_ = and_at end
+    if at_ >= 0 is
+        let l: CondRes = eval_condition(str::slice(cond, 0, at_), env)
+        if l.err != "" is return l end
+        ;; skrót: prawa strona nie jest liczona, gdy wynik jest już znany
+        if or_at >= 0 && l.ok is return l end
+        if or_at < 0 && !l.ok is return l end
+        return eval_condition(str::slice(cond, at_ + 2, cond.len()), env)
+    end
+    if cond.starts_with("!") && !cond.starts_with("!=") is
+        let r: CondRes = eval_condition(str::slice(cond, 1, cond.len()), env)
+        return CondRes { ok: !r.ok, err: r.err }
+    end
     for op in ["==", "!=", ">=", "<=", ">", "<"] is
-        let pos: int = find_operator(cond, op)
-        if pos >= 0 is
-            let left_raw: string = str::trim(str::slice(cond, 0, pos))
-            let right: string = strip_dq(str::trim(str::slice(cond, pos + op.len(), cond.len())))
-            let mut lv: string = left_raw
-            if left_raw.starts_with("@") is lv = core_env::value_to_string(core_env::get_var(env, str::slice(left_raw, 1, left_raw.len()))) end
-            if op == "==" is return lv == right end
-            if op == "!=" is return lv != right end
-            if op == ">=" is return fl(lv) >= fl(right) end
-            if op == "<=" is return fl(lv) <= fl(right) end
-            if op == ">" is return fl(lv) > fl(right) end
-            return fl(lv) < fl(right)
+        let pos: int = find_outside(cond, op)
+        if pos < 0 is continue end
+        let l: Operand = cond_value(str::slice(cond, 0, pos), env)
+        if l.err != "" is return CondRes { ok: false, err: l.err } end
+        let r: Operand = cond_value(str::slice(cond, pos + op.len(), cond.len()), env)
+        if r.err != "" is return CondRes { ok: false, err: r.err } end
+        if op == "==" is return CondRes { ok: l.v == r.v, err: "" } end
+        if op == "!=" is return CondRes { ok: l.v != r.v, err: "" } end
+        if !parser_ast::is_float_str(l.v) || !parser_ast::is_float_str(r.v) is
+            return CondRes { ok: false, err: "`" + op + "` porównuje liczby, a jest: `" + l.v + "` " + op + " `" + r.v + "`" }
         end
+        let a: f64 = conv::str_to_float(l.v)
+        let b: f64 = conv::str_to_float(r.v)
+        if op == ">=" is return CondRes { ok: a >= b, err: "" } end
+        if op == "<=" is return CondRes { ok: a <= b, err: "" } end
+        if op == ">" is return CondRes { ok: a > b, err: "" } end
+        return CondRes { ok: a < b, err: "" }
     end
-    if cond.starts_with("@") is
-        let v: string = core_env::value_to_string(core_env::get_var(env, str::slice(cond, 1, cond.len())))
-        return v != "" && v != "false" && v != "0"
-    end
-    return core_sys::run_inherit("sh -c " + core_sys::sq(cond)) == 0
+    let v: Operand = cond_value(cond, env)
+    if v.err != "" is return CondRes { ok: false, err: v.err } end
+    return CondRes { ok: v.v != "" && v.v != "false" && v.v != "0", err: "" }
+end
+
+;; koniec skryptu: czekamy na goroutines i sprzątamy
+pub fn finish_run(env: core_env::Env, r: ExecRes) -> ExecRes is
+    if r.fatal != "" is core_proc::kill_all(env.procs) end
+    let waited: bool = core_proc::finish(env.procs)
+    let bad: bool = run_defers(env, env.defers.base) || waited
+    if r.fatal != "" is return r end
+    if r.flow == 1 || r.flow == 2 is return ex_fatal("`break`/`continue` poza pętlą") end
+    if r.flow == 3 is return ex_fatal("`<-` poza funkcją") end
+    if bad && r.code == 0 is return ex_code(1) end
+    return r
 end
 
 ;; ── API wysokiego poziomu (lib.rs) ───────────────────────────────────────────
 pub fn run_source(source: string, env: core_env::Env) -> ExecRes is
     let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
     if p.err != "" is return ex_fatal(p.err) end
-    core_env::set_var(env, "HL_GEN", core_env::Value::VStr(to_string(parser_gen::gen_number(p.gen))))
     if p.shebang.present is core_env::set_var(env, "HL_SHEBANG", core_env::Value::VStr(p.shebang.raw)) end
-    return exec_nodes(p.nodes, env)
+return finish_run(env, exec_seq(p.nodes, env, true))
 end
