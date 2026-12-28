@@ -28,7 +28,6 @@ pub fn execute_source(source: string, filename: string, env: core_env::Env) -> i
         return b
     end
     let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
-    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
     if diags.len() > 0 is
         core_diagnostics::emit_all(diags, filename, source)
         let sum: core_diagnostics::DiagSummary = core_diagnostics::summary_of(diags)
@@ -44,21 +43,18 @@ pub fn execute_source(source: string, filename: string, env: core_env::Env) -> i
         env.last_exit = 2
         return 2
     end
-    core_env::set_var(env, "HL_GEN", core_env::Value::VStr(to_string(parser_gen_number(p))))
-    let r: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, env)
+    let r: core_exec::ExecRes = core_exec::finish_run(env, core_exec::exec_seq(p.nodes, env, true))
     if r.fatal != "" is
         core_diagnostics::emit(core_diagnostics::diag_note(core_diagnostics::error_to_diag(r.fatal), "blad runtime"), filename, source)
-        env.last_exit = 1
-        return 1
+        let mut code: int = r.code
+        if code == 0 is code = 1 end
+        env.last_exit = code
+        return code
     end
     env.last_exit = r.code
     return r.code
 end
 
-fn parser_gen_number(p: parser_parser::ParseOut) -> int is
-    if p.gen.n == 2147483647 is return 2 end
-    return p.gen.n
-end
 
 ;; ── wbudowane komendy REPL: -1 = to nie builtin ──────────────────────────────
 fn try_builtin(line: string, env: core_env::Env) -> int is
@@ -111,39 +107,30 @@ end
 
 fn print_help() is
     write(colors::bright_white("
-  Hacker Lang gen 2 — Referencja składni
-  ── GEN 1 ────────────────────────────────────────────────────
-  PRINT:     ~> tekst          -- wypisz tekst (@var interpolacja)
-  CMD:       >  komenda        -- uruchom komendę
-  SUDO:      ^> komenda        -- uruchom z sudo
-  ISO:       -> komenda        -- izolacja namespace
-  ISO+SU:    ^-> komenda       -- sudo + izolacja
-  VARS:      >> komenda        -- komenda z @zmiennymi
-  HSH:       *> komenda        -- uruchom przez hsh -c
-  BG:        & komenda         -- uruchom w tle
-  VAR:       % n = val         -- zmienna lokalna
-  REF:       @nazwa            -- odwołanie do zmiennej
-  EXPORT:    => n = val        -- export do środowiska
-  PETLA:     _N > cmd          -- powtórz N razy
-  IMPORT:    << plik.hl        -- importuj plik .hl
-  GOROUTINE: :* [nazwa] def    -- goroutine (blok + done)
-  CHANNEL:   :** nazwa         -- zadeklaruj channel
-  CHAN-OP:   *-- nazwa         -- wyślij/odbierz channel
-  ── GEN 2 ────────────────────────────────────────────────────
-  TYPED VAR: % n: int = 42     -- typowana zmienna (int/float/str/bool)
-  ARITH:     $( expr ) -> @var -- arytmetyka natywna
-  PIPE:      > cmd |> @var     -- pipe wyniku do zmiennej
-  FOR-IN:    @ item in lista   -- pętla for-in (done)
-  WHILE:     ?~ warunek        -- pętla while (done)
-  SWITCH:    ? switch @var     -- switch/case (| wzorzec ... | * ... done)
-  BUILTIN:   /> cmd args       -- wbudowane coreutils (ls cat grep find ...)
-  HACKEROS:  || narzędzie args -- HackerOS API
-  ── WSPÓLNE ──────────────────────────────────────────────────
-  FUNC DEF:  : nazwa def ... done      FUNC CALL: -- nazwa
-  COND:      ? ok / ? err ... done
-  IMPORT:    # <main/lib> / # <bit/lib> / # <hlib/lib> / # <github/u/r>
+  Hacker Lang 1.0 — Referencja składni
+  PRINT:     ~> tekst              -- wypisz tekst (@zmienna; @@ = znak @)
+  CMD:       >  komenda            -- komenda   (^> sudo, -> izolacja, ^-> obie)
+  PIPE:      > cmd |> @var         -- wynik komendy do zmiennej
+  BUILTIN:   /> cmd args           -- wbudowane coreutils
+  HSH:       *> komenda            -- przez hsh -c
+  BG:        & komenda             -- w tle
+  VAR:       % n = val             -- zmienna  (% n: int = 42)
+  EXPORT:    => n = val            -- zmienna środowiskowa
+  ARITH:     $( @a + 1 ) -> @b     -- + - * / % **
+  IF:        ? @a == 1  ?| @a == 2  ?_  done
+  STATUS:    ? ok / ? err ... done -- wynik poprzedniej komendy
+  SWITCH:    ? switch @v  | wzorzec ... | * ...  done
+  FOR:       @ x in lista ... done
+  WHILE:     ?~ warunek ... done   -- break, continue
+  REPEAT:    _3 > komenda
+  FUNC:      : nazwa a b def ... <- wynik ... done
+  CALL:      -- nazwa x 'y z' |> @var
+  GOROUTINE: :* [nazwa] def ... done
+  CHANNEL:   :** k      *-- k wartość      *-- k |> @var
+  IMPORT:    << plik.hl   # <main/lib>   # <bit/lib>   # <github/u/r>
   DEP:       // narzędzie
-  COMMENTS:  ;; linia  ///  doc  // blok \\\\
+  HACKEROS:  || narzędzie args
+  COMMENTS:  ;; linia   /// doc
   BUILTINS:  cd, vars, funcs, help, clear, exit
 "))
 end
@@ -196,8 +183,8 @@ end
 
 fn is_block_start(line: string) -> bool is
     let is_func: bool = line.starts_with(":") && !line.starts_with("::") && !line.starts_with(":*") && line.ends_with("def")
-    let is_gor: bool = line.starts_with(":*")
-    let is_cond: bool = line.starts_with("? ok") || line.starts_with("? err")
+    let is_gor: bool = line.starts_with(":*") && !line.starts_with(":**")
+    let is_cond: bool = line.starts_with("?") && !line.starts_with("?|") && !line.starts_with("?_") && !line.starts_with("? _")
     let is_for: bool = line.starts_with("@") && line.contains(" in ")
     let is_while: bool = line.starts_with("?~")
     let is_switch: bool = line.starts_with("? switch")
@@ -212,7 +199,7 @@ pub fn print_banner() is
     ██╔══██║██╔══██║██║     ██╔═██╗ ██╔══╝  ██╔══██╗
     ██║  ██║██║  ██║╚██████╗██║  ██╗███████╗██║  ██║
     ╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝
-    L A N G  gen 2  --  REPL")))
+    L A N G  1.0  --  REPL")))
 end
 
 fn editor_loop(env: core_env::Env, ctx: string, show_hint: bool) is
