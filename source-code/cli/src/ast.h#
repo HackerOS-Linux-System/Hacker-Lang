@@ -3,7 +3,7 @@ using "2026"
 use "std -> strings" from "str"
 use "bit -> hlib" from "hlib"
 mod parser_ast
-mod parser_gen
+mod parser_meta
 
 fn q(s: string) -> string is return hlib::quote_json(s) end
 
@@ -13,6 +13,7 @@ fn parts_json(parts: [parser_ast::StringPart]) -> string is
         match p is
             parser_ast::StringPart::Literal(s) => xs.push("{\"Literal\":" + q(s) + "}")
             parser_ast::StringPart::Var(v) => xs.push("{\"Var\":" + q(v) + "}")
+            parser_ast::StringPart::GluedVar(v) => xs.push("{\"Var\":" + q(v) + "}")
             parser_ast::StringPart::DynVar(inner) => xs.push("{\"DynVar\":" + parts_json(inner) + "}")
         end
     end
@@ -85,8 +86,19 @@ fn node_json(n: parser_ast::Node) -> string is
         parser_ast::Node::Import(lib, d) => return "{\"Import\":{\"lib\":" + q(lib) + ",\"detail\":" + q(d) + "}" + "}"
         parser_ast::Node::FileImport(p, d) => return "{\"FileImport\":{\"path\":" + q(p) + ",\"detail\":" + q(d) + "}" + "}"
         parser_ast::Node::DirImport(p) => return "{\"DirImport\":{\"path\":" + q(p) + "}" + "}"
-        parser_ast::Node::FuncDef(name, b) => return "{\"FuncDef\":{\"name\":" + q(name) + ",\"body\":" + list_json(b) + "}" + "}"
-        parser_ast::Node::FuncCall(name) => return "{\"FuncCall\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::FuncDef(name, params, b) => return "{\"FuncDef\":{\"name\":" + q(name) + ",\"params\":" + q(str::join(params, " ")) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::FuncCall(name, args, target) => return "{\"FuncCall\":{\"name\":" + q(name) + ",\"args\":" + q(args) + ",\"target\":" + q(target) + "}" + "}"
+        parser_ast::Node::If(arms) => is
+            let mut xs: [string] = []
+            for a in arms is xs.push("{\"cond\":" + q(a.cond) + ",\"body\":" + list_json(a.body) + "}") end
+            return "{\"If\":[" + str::join(xs, ",") + "]}"
+        end
+        parser_ast::Node::Return(v) => return "{\"Return\":" + q(v) + "}"
+        parser_ast::Node::Break => return "\"Break\""
+        parser_ast::Node::Continue => return "\"Continue\""
+        parser_ast::Node::Defer(body) => return "{\"Defer\":" + nodes_to_json(body) + "}"
+        parser_ast::Node::ListAppend(name, _) => return "{\"ListAppend\":" + q(name) + "}"
+        parser_ast::Node::SourceLine(n) => return "{\"Line\":" + to_string(n) + "}"
         parser_ast::Node::ArenaFuncDef(name, size, b) => return "{\"ArenaFuncDef\":{\"name\":" + q(name) + ",\"size\":" + q(parser_ast::arena_display(size)) + ",\"body\":" + list_json(b) + "}" + "}"
         parser_ast::Node::ArenaFuncCall(name, a) => return "{\"ArenaFuncCall\":{\"name\":" + q(name) + ",\"args\":" + parts_json(a) + "}" + "}"
         parser_ast::Node::Conditional(c, b) => is
@@ -98,7 +110,7 @@ fn node_json(n: parser_ast::Node) -> string is
             return "{\"Conditional\":{\"condition\":" + q(k) + ",\"body\":" + list_json(b) + "}" + "}"
         end
         parser_ast::Node::ForIn(v, it, b) => return "{\"ForIn\":{\"var\":" + q(v) + ",\"iterable\":" + parts_json(it) + ",\"body\":" + list_json(b) + "}" + "}"
-        parser_ast::Node::WhileLoop(c, b) => return "{\"WhileLoop\":{\"condition\":" + parts_json(c) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::WhileLoop(c, b) => return "{\"WhileLoop\":{\"condition\":" + q(c) + ",\"body\":" + list_json(b) + "}" + "}"
         parser_ast::Node::MatchExpr(s, arms) => is
             let mut xs: [string] = []
             for a in arms is xs.push("{\"pattern\":" + q(a.pattern) + ",\"body\":" + list_json(a.body) + "}") end
@@ -108,13 +120,13 @@ fn node_json(n: parser_ast::Node) -> string is
         parser_ast::Node::PipeToVar(c, m, v) => return "{\"PipeToVar\":{\"command\":" + q(c) + ",\"mode\":" + q(mode_name(m)) + ",\"var_name\":" + q(v) + "}" + "}"
         parser_ast::Node::HackerOsApi(t, a) => return "{\"HackerOsApi\":{\"tool\":" + q(t.display) + ",\"binary\":" + q(t.binary) + ",\"args\":" + parts_json(a) + "}" + "}"
         parser_ast::Node::Goroutine(name, b) => return "{\"Goroutine\":{\"name\":" + q(name) + ",\"body\":" + list_json(b) + "}" + "}"
-        parser_ast::Node::ChannelOp(name) => return "{\"ChannelOp\":{\"name\":" + q(name) + "}" + "}"
+        parser_ast::Node::ChannelOp(name, _, _) => return "{\"ChannelOp\":{\"name\":" + q(name) + "}" + "}"
         parser_ast::Node::Channel(name) => return "{\"Channel\":{\"name\":" + q(name) + "}" + "}"
         parser_ast::Node::BlockComment(s) => return "{\"BlockComment\":" + q(s) + "}"
         parser_ast::Node::DocComment(s) => return "{\"DocComment\":" + q(s) + "}"
         parser_ast::Node::LineComment(s) => return "{\"LineComment\":" + q(s) + "}"
         parser_ast::Node::Block(b) => return "{\"Block\":" + list_json(b) + "}"
-        parser_ast::Node::ExternDef(f, rt, b) => return "{\"ExternDef\":{\"file\":" + q(f) + ",\"runtime\":" + q(parser_gen::runtime_name(rt)) + ",\"body\":" + list_json(b) + "}" + "}"
+        parser_ast::Node::ExternDef(f, rt, b) => return "{\"ExternDef\":{\"file\":" + q(f) + ",\"runtime\":" + q(parser_meta::runtime_name(rt)) + ",\"body\":" + list_json(b) + "}" + "}"
     end
     return "null"
 end
