@@ -5,7 +5,7 @@ using "2026"
 
 use "std -> strings" from "str"
 
-;; ── typy zmiennych (gen 2) ───────────────────────────────────────────────────
+;; ── typy zmiennych ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 enum VarType is
     TString
     TInt
@@ -40,6 +40,8 @@ enum StringPart is
     Literal(string)
     Var(string)
     DynVar([StringPart])
+    ;; `tekst@nazwa`: zmienna, jeśli istnieje, inaczej zwykły tekst (e-maile, user@host)
+    GluedVar(string)
 end
 
 ;; ── tryby komend ─────────────────────────────────────────────────────────────
@@ -255,6 +257,11 @@ enum ExportValue is
     ExpList([[StringPart]])
 end
 
+struct IfArm is
+    pub cond: string        ;; "" = gałąź `?_`
+    pub body: [Node]
+end
+
 struct MatchArm is
     pub pattern: string
     pub body: [Node]
@@ -278,19 +285,27 @@ enum Node is
     Import(string, string)
     FileImport(string, string)
     DirImport(string)
-    FuncDef(string, [Node])
-    FuncCall(string)
+    FuncDef(string, [string], [Node])
+    FuncCall(string, string, string)
+    If([IfArm])
+    Return(string)
+    Break
+    Continue
+    ;; blok wykonywany przy wyjściu ze skryptu lub funkcji, także po błędzie
+    Defer([Node])
+    ListAppend(string, VarValue)
+    SourceLine(int)
     ArenaFuncDef(string, ArenaSize, [Node])
     ArenaFuncCall(string, [StringPart])
     Conditional(ConditionKind, [Node])
     ForIn(string, [StringPart], [Node])
-    WhileLoop([StringPart], [Node])
+    WhileLoop(string, [Node])
     MatchExpr([StringPart], [MatchArm])
     Arithmetic(string, string)
     PipeToVar(string, CommandMode, string)
     HackerOsApi(HackerOsTool, [StringPart])
     Goroutine(string, [Node])
-    ChannelOp(string)
+    ChannelOp(string, string, string)
     Channel(string)
     BlockComment(string)
     DocComment(string)
@@ -304,6 +319,7 @@ pub fn node_is_comment(n: Node) -> bool is
         Node::LineComment(_) => return true
         Node::DocComment(_) => return true
         Node::BlockComment(_) => return true
+        Node::SourceLine(_) => return true
         _ => return false
     end
     return false
@@ -327,6 +343,12 @@ pub fn parse_string_parts(s: string) -> [StringPart] is
         let c: int = byte_at(s, i)
         if c == 64 && i + 1 < n is
             let nx: int = byte_at(s, i + 1)
+            if nx == 64 is
+                lit = lit + "@"
+                i += 2
+                continue
+            end
+            let glued: bool = i > 0 && byte_at(s, i - 1) < 128 && is_name_char(byte_at(s, i - 1))
             if nx == 123 is
                 if lit != "" is
                     parts.push(StringPart::Literal(lit))
@@ -349,18 +371,15 @@ pub fn parse_string_parts(s: string) -> [StringPart] is
                 let start: int = i
                 while i < n && is_name_char(byte_at(s, i)) && byte_at(s, i) < 128 is i += 1 end
                 let var_name: string = str::slice(s, start, i)
-                ;; compound ref: @arg@_i
-                if i + 1 < n && byte_at(s, i) == 64 && is_name_start(byte_at(s, i + 1)) && byte_at(s, i + 1) < 128 is
-                    let mut dyn_parts: [StringPart] = [StringPart::Var(var_name)]
-                    while i + 1 < n && byte_at(s, i) == 64 && is_name_start(byte_at(s, i + 1)) && byte_at(s, i + 1) < 128 is
-                        i += 1
-                        let s2: int = i
-                        while i < n && is_name_char(byte_at(s, i)) && byte_at(s, i) < 128 is i += 1 end
-                        dyn_parts.push(StringPart::Var(str::slice(s, s2, i)))
-                    end
-                    parts.push(StringPart::DynVar(dyn_parts))
+                if glued is
+                    parts.push(StringPart::GluedVar(var_name))
                 else is
                     parts.push(StringPart::Var(var_name))
+                end
+                ;; `@repo@@tag` → wartość, małpa, wartość
+                if i + 2 < n && byte_at(s, i) == 64 && byte_at(s, i + 1) == 64 && is_name_start(byte_at(s, i + 2)) is
+                    lit = lit + "@"
+                    i += 1
                 end
                 continue
             end
@@ -379,6 +398,7 @@ pub fn parts_has_vars(parts: [StringPart]) -> bool is
     for p in parts is
         match p is
             StringPart::Var(_) => return true
+            StringPart::GluedVar(_) => return true
             StringPart::DynVar(_) => return true
             _ => write_no_op()
         end
