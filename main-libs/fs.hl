@@ -1,8 +1,4 @@
-;;; main/fs.hl — System plikow
-;;; /usr/lib/HackerOS/Hacker-Lang/main-libs/fs.hl
-using <gen 2>
-
-> echo "$HOME" |> @FS_HOME
+> printf '%s\n' "$HOME" |> @FS_HOME
 % FS_TMP       = /tmp
 % FS_ETC       = /etc
 % FS_VAR_LOG   = /var/log
@@ -25,15 +21,15 @@ done
 
 : fs_size def
     ;; Uzycie: % _fs_path = /sciezka && -- fs_size → @_fs_size
-    >> bash -c "du -sh @_fs_path 2>/dev/null | cut -f1" |> @_fs_size
+    >> du -sh @_fs_path 2>/dev/null | cut -f1 |> @_fs_size
 done
 
 : fs_lines def
     ;; Uzycie: % _fs_path = plik && -- fs_lines → @_fs_lines
-    >> bash -c "wc -l < @_fs_path 2>/dev/null | tr -d ' '" |> @_fs_lines
+    >> wc -l < @_fs_path | tr -d ' ' |> @_fs_lines
 done
 
 : fs_ext def
     ;; Uzycie: % _fs_path = plik.txt && -- fs_ext → @_fs_ext
-    >> bash -c "echo @_fs_path | sed 's/.*\\.//'" |> @_fs_ext
+    >> printf '%s' @_fs_path | sed 's/.*\.//' |> @_fs_ext
 done
