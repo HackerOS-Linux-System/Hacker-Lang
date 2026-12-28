@@ -3,7 +3,6 @@ using "2026"
 use "std -> fs" from "fs"
 use "std -> strings" from "str"
 mod parser_ast
-mod parser_gen
 mod parser_parser
 mod compiler_bytecode
 mod compiler_cache
@@ -17,9 +16,13 @@ struct CompileRes is
     pub error: string
 end
 
-pub fn compile_source_to_module(source: string, source_path: string) -> compiler_bytecode::Module is
-    let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
-    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, source_path, parser_gen::gen_number(meta.gen))
+fn build_module(nodes: [parser_ast::Node], source: string, source_path: string) -> compiler_bytecode::Module is
+    if !compiler_lower::vm_safe(nodes) is
+        let m: compiler_bytecode::Module = compiler_bytecode::module_new(source_path)
+        m.source_text = source
+        return m
+    end
+    let m: compiler_bytecode::Module = compiler_lower::lower_ast(nodes, source_path)
     compiler_optimize::optimize_module(m)
     return m
 end
@@ -27,8 +30,7 @@ end
 pub fn compile_source_to_bc(source: string, source_path: string, out_path: string) -> CompileRes is
     let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
     if meta.err != "" is return CompileRes { ok: false, path: "", error: meta.err } end
-    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, source_path, parser_gen::gen_number(meta.gen))
-    compiler_optimize::optimize_module(m)
+    let m: compiler_bytecode::Module = build_module(meta.nodes, source, source_path)
     let mut bc: string = out_path
     if bc == "" is
         let dir: string = core_sys::dirname(source_path)
@@ -49,7 +51,6 @@ end
 ;; kompilacja z cache (~/.hackeros/hacker-lang/cache/<fnv1a>.bc)
 pub fn compile_to_cache(source: string, source_path: string) -> CompileRes is
     compiler_cache::ensure_cache_dir()
-    compiler_cache::cache_cleanup_if_needed()
     let hash: string = compiler_cache::fnv1a(source, source_path)
     let cp: string = compiler_cache::bc_cache_path(hash)
     if fs::exists(cp) is
@@ -57,5 +58,8 @@ pub fn compile_to_cache(source: string, source_path: string) -> CompileRes is
             return CompileRes { ok: true, path: cp, error: "" }
         end
     end
-    return compile_source_to_bc(source, source_path, cp)
+    let res: CompileRes = compile_source_to_bc(source, source_path, cp)
+    ;; po zapisie, żeby w cache zostało najwyżej CACHE_MAX_FILES plików
+    compiler_cache::cache_cleanup_if_needed()
+    return res
 end
