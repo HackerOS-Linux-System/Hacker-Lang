@@ -26,7 +26,7 @@ end
 
 fn header(m: model::Model) -> string is
     let sw: int = model::sidebar_w()
-    let right: string = "gen 1 / gen 2 / ROLLING  hl-docs " + m.version
+    let right: string = "hl-docs " + m.version
     let rw: int = m.width - sw
     let logo: string = p(m, uni::center("◆ HACKER LANG DOCS", sw), styles::magenta(), styles::panel(), true)
     if rw <= 0 is return fill(m, logo, sw, m.width, styles::panel()) end
@@ -76,14 +76,13 @@ fn welcome_rows(m: model::Model, rw: int, rows: [string]) is
     rows.push(blank(m, rw, bgc))
     rows.push(blank(m, rw, bgc))
     rows.push(pane_text(m, "Wybierz temat z menu po lewej (" + to_string(n) + " sekcji).", styles::text(), false, 3, rw))
-    rows.push(pane_text(m, "Obslugiwane: gen 1, gen 2, ROLLING", styles::text(), false, 3, rw))
     rows.push(blank(m, rw, bgc))
     let hints: [string] = ["↑↓ / j k — nawigacja", "Enter — otwórz", "/ — szukaj", "? — skróty klawiszowe", "q — wyjdz"]
     for h in hints is
         rows.push(pane_text(m, h, styles::muted(), false, 3, rw))
     end
     rows.push(blank(m, rw, bgc))
-    let tip: string = " 💡 ROLLING = najnowsze funkcje pre-gen 3 "
+    let tip: string = " 💡 Blad zatrzymuje skrypt, chyba ze go obsluzysz "
     let tw: int = uni::str_width(tip)
     rows.push(p(m, uni::spaces(5), -1, bgc, false) + p(m, tip, styles::yellow(), styles::tip_bg(), false) + fill(m, "", 5 + tw, rw, bgc))
 end
