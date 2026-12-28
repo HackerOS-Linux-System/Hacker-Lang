@@ -6,7 +6,6 @@ use "std -> fs" from "fs"
 use "std -> env" from "osenv"
 use "bit -> colors" from "colors"
 mod parser_ast
-mod parser_gen
 mod parser_parser
 mod core_env
 mod core_sys
@@ -14,6 +13,7 @@ mod core_exec
 mod core_libs
 mod core_envmgr
 mod core_diagnostics
+mod core_check
 mod hlib_main
 mod compiler_bytecode
 mod compiler_cache
@@ -26,7 +26,7 @@ mod cli_hlib
 
 pub let HL_SCRIPTS_DIR: string = "/usr/share/HackerOS/Scripts/Bin"
 pub let HL_MAIN_LIBS_DIR: string = "/usr/lib/HackerOS/Hacker-Lang/main-libs"
-pub let HL_VERSION_STR: string = "gen 2"
+pub let HL_VERSION_STR: string = "1.0"
 
 fn magenta_b(s: string) -> string is return colors::bold(colors::bright_magenta(s)) end
 fn err_b() -> string is return colors::bold(colors::red("BŁĄD")) end
@@ -66,15 +66,8 @@ fn run_file_with_diag(file: string, env: core_env::Env, verbose: bool) -> int is
         core_sys::eprint(err_b() + " Plik nie istnieje: " + file)
         return 1
     end
-    if verbose is
-        let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(file))
-        if p.err == "" is
-            let mut sb: string = "(brak)"
-            if p.shebang.present is sb = p.shebang.raw end
-            core_sys::eprint("  Gen: " + colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen))) + "  Shebang: " + colors::bright_black(sb))
-        end
-    end
     core_env::set_var(env, "HL_SCRIPT", core_env::Value::VStr(file))
+    compiler_cache::cache_cleanup_if_needed()
     return shell_lib::run_file(file, env)
 end
 
@@ -85,7 +78,6 @@ fn run_file_jit(file: string, args: [string]) -> int is
     end
     let source: string = fs::read(file)
     let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
-    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
     if diags.len() > 0 is
         core_diagnostics::emit_all(diags, core_sys::basename(file), source)
         let sum: core_diagnostics::DiagSummary = core_diagnostics::summary_of(diags)
@@ -96,15 +88,6 @@ fn run_file_jit(file: string, args: [string]) -> int is
     if p.err != "" is
         core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), core_sys::basename(file), source)
         return 2
-    end
-    ;; VM nie widzi funkcji z bibliotek `# <...>` — takie skrypty od razu idą do interpretera
-    for line in str::split(source, "\n") is
-        if line.starts_with("# <") is
-            core_sys::eprint(colors::bright_black("[hl] skrypt importuje biblioteki — używam interpretera"))
-            let env: core_env::Env = core_env::env_new()
-            inject_args(env, args)
-            return run_file_with_diag(file, env, false)
-        end
     end
     let err: [string] = []
     let code: int = jit_runner::run_hl_file(file, args, err)
@@ -155,7 +138,7 @@ fn cmd_compile(file: string, output: string) -> int is
         return 0
     end
     if file.ends_with(".bc") is
-        core_sys::eprint(magenta_b("hl compile:") + " Kompilacja .bc → ELF nie jest jeszcze dostępna w gen 2.")
+        core_sys::eprint(magenta_b("hl compile:") + " Kompilacja .bc → ELF nie jest jeszcze dostępna w tej wersji.")
         core_sys::eprint("  Użyj " + colors::bright_cyan("hl run plik.bc") + " aby uruchomić bytecode.")
         return 1
     end
@@ -198,7 +181,7 @@ fn script_description(path: string) -> string is
             let d: string = str::trim(str::slice(t, 2, t.len()))
             if d != "" && !d.starts_with("=") is return d end
         end
-        if t != "" && !t.starts_with("#") && !t.starts_with(";") && !t.starts_with("using") is break end
+        if t != "" && !t.starts_with("#") && !t.starts_with(";") is break end
     end
     return ""
 end
@@ -238,23 +221,19 @@ fn print_version() is
     write(magenta_b("Hacker Lang") + " " + colors::bright_white(HL_VERSION_STR))
     write("")
     write(colors::bright_yellow("Komponenty (przepisane na H# + bit.io):"))
-    write("  parser_*       gen 2  -- Lexer, Parser, AST, Gen, Shebang")
-    write("  core_*         gen 2  -- Executor, Env, Quick Functions, Diagnostics (nidus), hlib (hlib API)")
-    write("  coreutils_lib  gen 2  -- Wbudowane coreutils (/> ...)")
-    write("  compiler_*     gen 2  -- Bytecode compiler (AST → .bc) + optymalizator")
-    write("  jit_*          gen 2  -- VM + JIT (Cranelift z bit.io przez hlib API)")
-    write("  shell_lib      gen 2  -- REPL, Shell, Completion")
-    write("  playground     gen 2  -- wasm (biblioteka wasm z bit.io)")
-    write("  hl-docs / hlh  gen 2  -- Dokumentacja TUI / tłumacz .hl")
+    write("  parser_*              -- Lexer, Parser, AST, Shebang")
+    write("  core_*                -- Executor, Env, Quick Functions, Diagnostics (nidus), hlib (hlib API)")
+    write("  coreutils_lib         -- Wbudowane coreutils (/> ...)")
+    write("  compiler_*            -- Bytecode compiler (AST → .bc) + optymalizator")
+    write("  jit_*                 -- VM + JIT (Cranelift z bit.io przez hlib API)")
+    write("  shell_lib             -- REPL, Shell, Completion")
+    write("  playground            -- wasm (biblioteka wasm z bit.io)")
+    write("  hl-docs / hlh         -- Dokumentacja TUI / tłumacz .hl")
     write("")
     write(colors::bright_yellow("Tryby wykonania:"))
     write("  " + colors::bold(colors::bright_green("tree-walk")) + " (domyślny)     -- stabilny, pełna obsługa @VAR")
     write("  " + colors::bold(colors::bright_yellow("JIT pipeline")) + " (hl run --jit) -- .hl→.bc→VM + Cranelift (pętle numeryczne)")
     write("  " + colors::bold(colors::bright_cyan(".bc execute")) + " (hl run plik.bc) -- bezpośrednie wykonanie bytecode")
-    write("")
-    write(colors::bright_yellow("System Genów:"))
-    write("  Aktualny max gen: " + colors::bold(colors::bright_magenta("gen " + to_string(parser_gen::HL_MAX_GEN))))
-    write("  Deklaracja:       " + colors::bright_cyan("using <gen 2>"))
     write("")
     write(colors::bright_yellow("Importy:"))
     write("  " + colors::bright_cyan("# <main/nazwa>") + "      -- biblioteka standardowa")
@@ -279,9 +258,8 @@ UŻYCIE:
 KOMENDY:
   run [--jit] <plik> [-- args]   uruchom (domyślnie: tree-walk; --jit: bytecode+Cranelift)
   compile <plik.hl> [-o out.bc]  kompiluj do bytecode
-  check [--meta] <plik>          lint + parsowanie (diagnostyki nidus)
+  check <plik>                   lint + parsowanie (diagnostyki nidus)
   ast <plik>                     drzewo składniowe (JSON)
-  gen-info <plik>                gen, shebang, liczba węzłów
   repl | shell [-c CMD]          REPL / powłoka hl
   exec <nazwa> | search <q|all>  skrypty systemowe " + HL_SCRIPTS_DIR + "
   lib | env <create|enter|exit|remove|list|status>
@@ -311,8 +289,8 @@ fn cmd_jit_info() -> int is
     return 0
 end
 
-;; ── check / gen-info / ast ───────────────────────────────────────────────────
-fn cmd_check(file: string, show_meta: bool) -> int is
+;; ── check / ast ──────────────────────────────────────────────────────────────
+fn cmd_check(file: string) -> int is
     if !fs::exists(file) is
         core_sys::eprint(err_b() + " Plik nie istnieje: " + file)
         return 1
@@ -320,7 +298,6 @@ fn cmd_check(file: string, show_meta: bool) -> int is
     let source: string = fs::read(file)
     let fname: string = core_sys::basename(file)
     let mut diags: [core_diagnostics::Diag] = core_diagnostics::lint_source(source)
-    for d in core_diagnostics::lint_gen(source) is diags.push(d) end
     let mut code: int = 0
     if diags.len() > 0 is
         core_diagnostics::emit_all(diags, fname, source)
@@ -334,29 +311,31 @@ fn cmd_check(file: string, show_meta: bool) -> int is
             core_diagnostics::emit(core_diagnostics::parse_error_to_diag(p.err, p.line, p.col), fname, source)
             code = 1
         else is
-            write(colors::bold(colors::green("OK")) + " " + colors::bright_white(file) + " (" + to_string(p.nodes.len()) + " węzłów, gen " + to_string(parser_gen::gen_number(p.gen)) + ", " + to_string(diags.len()) + " ostrzeżeń)")
-            if show_meta is
-                write("  Gen:     " + colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen))))
-                if p.shebang.present is write("  Shebang: " + colors::bright_black(p.shebang.raw)) end
-                write("  Funkcjonalności gen 2: " + str::join(parser_parser::gen2_features_used(p.nodes), ", "))
+            let mut dir: string = "."
+            let slash: int = core_sys::rfind(file, 47)
+            if slash >= 0 is dir = str::slice(file, 0, slash) end
+            let mut warnings: int = diags.len()
+            let mut errors: int = 0
+            for pr in core_check::analyze(p.nodes, dir) is
+                let mut d: core_diagnostics::Diag = core_diagnostics::diag_warning(pr.msg)
+                if pr.error is
+                    d = core_diagnostics::diag_error(pr.msg)
+                    errors += 1
+                else is
+                    warnings += 1
+                end
+                if pr.line > 0 is d = core_diagnostics::diag_span(d, pr.line, 1, 1) end
+                core_diagnostics::emit(d, fname, source)
+            end
+            if errors > 0 is
+                write(colors::bold(colors::red("BŁĘDY")) + " " + colors::bright_white(file) + " (błędów: " + to_string(errors) + ", ostrzeżeń: " + to_string(warnings) + ")")
+                code = 2
+            else is
+                write(colors::bold(colors::green("OK")) + " " + colors::bright_white(file) + " (" + to_string(warnings) + " ostrzeżeń)")
             end
         end
     end
     return code
-end
-
-fn cmd_gen_info(file: string) -> int is
-    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(file))
-    if p.err != "" is
-        core_sys::eprint(err_b() + " " + p.err)
-        return 1
-    end
-    write(colors::bold(colors::bright_cyan("=== Hacker Lang Meta ===")))
-    write("  Plik:    " + colors::bright_white(file))
-    write("  Gen:     " + colors::bold(colors::bright_magenta("gen " + to_string(parser_gen::gen_number(p.gen)))))
-    if p.shebang.present is write("  Shebang: " + colors::bright_black(p.shebang.raw)) else is write("  Shebang: " + colors::bright_black("(brak)")) end
-    write("  Węzły:   " + colors::bright_white(to_string(p.nodes.len())))
-    return 0
 end
 
 fn cmd_ast(file: string) -> int is
@@ -514,24 +493,15 @@ pub fn main_cli() -> int is
         return 0
     end
     if cmd == "check" is
-        let mut file: string = ""
-        let mut meta: bool = false
-        for a in rest is
-            if a == "--meta" is meta = true elsif file == "" is file = a end
-        end
-        if file == "" is
-            core_sys::eprint(err_b() + " Użycie: hl check [--meta] <plik>")
+        if rest.len() == 0 is
+            core_sys::eprint(err_b() + " Użycie: hl check <plik>")
             return 2
         end
-        return cmd_check(file, meta)
+        return cmd_check(rest[0])
     end
     if cmd == "ast" is
         if rest.len() == 0 is return 2 end
         return cmd_ast(rest[0])
-    end
-    if cmd == "gen-info" is
-        if rest.len() == 0 is return 2 end
-        return cmd_gen_info(rest[0])
     end
     if cmd == "clean" is
         core_libs::cmd_clean_cache()
