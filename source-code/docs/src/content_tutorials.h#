@@ -3,96 +3,31 @@ mod section
 pub fn tutorial_sections() -> [section::Section] is
     let mut out: [section::Section] = []
     out.push(section::Section {
-        title: "Tutorial: gen 1 — pelny przyklad",
+        title: "Tutorial: pełny przykład",
         category: "TUTORIALE",
         content: "p|
-1|Tutorial: gen 1 full
+1|Tutorial: pelny przyklad
 p|
 p|
 p|
-2|Wszystkie funkcje gen 1
+2|Skrypt
 C|#!/usr/bin/env hl
-c|/// Przyklad gen 1
-c|using <gen 1>
-c|
-c|// curl
-c|# <main/colors>
-c|<< helpers.hl
-c|
-c|% target = 192.168.1.1
-c|
-c|;; Tlo
-c|& python3 -m http.server 9000
-c|~> @COLOR_GREEN PID: @_bg_pid @COLOR_RESET
-c|
-c|;; Hsh
-c|*> notify-send \"Start\"
-c|
-c|;; Petla
-c|_3 > ping -c 1 @target
-c|
-c|;; Goroutine + channel
-c|:** wyniki
-c|:*
-c|    >> curl -s http://@target
-c|    *-- wyniki
-c|done
-c|*-- wyniki
-c|
-c|;; Funkcja
-c|: pokaz def
-c|    ~> Gotowe!
-c|done
-c|-- pokaz",
-    })
-    out.push(section::Section {
-        title: "Tutorial: gen 2 — pelny przyklad",
-        category: "TUTORIALE",
-        content: "p|
-1|Tutorial: gen 2 full
-p|
-p|
-p|
-2|Wszystkie funkcje gen 2
-C|#!/usr/bin/env hl
-c|/// Przyklad gen 2
-c|using <gen 2>
-c|
 c|# <main/colors>
 c|
-c|% count: int  = 0
-c|% limit: int  = 5
-c|% host:  str  = \"localhost\"
-c|
-c|;; For-in
-c|@ port in 80 443 8080 22 3306
-c|    ~> Skanuje port: @port
+c|: sprawdz host port def
 c|    >> nc -z -w1 @host @port
 c|    ? ok
-c|        ::green Otwarty!
+c|        ::green otwarty: @port
+c|    done
+c|    ? err
+c|        ~> zamkniety: @port
 c|    done
 c|done
 c|
-c|;; While
-c|?~ @count < @limit
-c|    $(@count + 1) -> @count
-c|    ~> Krok @count
-c|done
-c|
-c|;; Switch
-c|> hostname |> @myhost
-c|? switch @myhost
-c|| hackeros-dev
-c|    ~> Srodowisko dev
-c|| hackeros-prod
-c|    ~> Srodowisko prod
-c|| *
-c|    ~> Host: @myhost
-c|done
-c|
-c|;; Arytmetyka
-c|$(10 * @limit + @count) -> @result
-c|~> Wynik: @result",
+c|% host = localhost
+c|@ port in 22 80 443
+c|    -- sprawdz @host @port
+c|done",
     })
     out.push(section::Section {
         title: "Tutorial: update-hackeros.hl",
