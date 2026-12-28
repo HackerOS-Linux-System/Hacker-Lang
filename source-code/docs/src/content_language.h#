@@ -1,0 +1,262 @@
+mod section
+
+pub fn language_sections() -> [section::Section] is
+    let mut out: [section::Section] = []
+    out.push(section::Section {
+        title: "Komendy i print",
+        category: "JĘZYK",
+        content: "p|
+1|Komendy i print
+p|
+p|
+p|
+2|Print
+C|~> Hello, world!
+c|~> Uzytkownik: @USER
+c|::green tekst na zielono
+p|
+2|Operatory komend
+C|> ls -la              ;; komenda
+c|>> ping -c 1 @host    ;; komenda ze zmiennymi
+c|^> apt update         ;; sudo
+c|-> ./skrypt.sh        ;; izolacja namespace
+c|^-> ./skrypt.sh       ;; sudo + izolacja
+c|*> ls                 ;; przez hsh -c
+c||| hco status         ;; narzedzia HackerOS
+p|
+2|Tlo i powtorzenia
+C|& python3 -m http.server 8080
+c|~> PID: @_bg_pid
+c|_3 > ping -c 1 localhost
+p|
+2|cd
+p|  cd jest wbudowane: zmiana katalogu obowiazuje w kolejnych liniach.",
+    })
+    out.push(section::Section {
+        title: "Zmienne",
+        category: "JĘZYK",
+        content: "p|
+1|Zmienne
+p|
+p|
+p|
+2|Skladnia
+C|% name = HackerOS
+c|% count: int = 42
+c|% price: float = 9.99
+c|% flag: bool = true
+c|=> EDITOR = hedit          ;; export do srodowiska
+c|> hostname |> @host        ;; wynik komendy do zmiennej
+c|$(10 * @count) -> @result  ;; arytmetyka: + - * / % ** i nawiasy
+p|
+2|Zmienne w komendach sa bezpieczne
+p|  @zmienna w komendzie to zawsze jeden argument, rowniez gdy ma spacje.
+p|  Wartosc nigdy nie jest wykonywana jako kod powloki.
+p|  Przyklad: po % flagi = -l -a komenda > ls @flagi dostanie jeden argument.
+p|  Gdy maja byc dwa argumenty, uzyj listy: % flagi = [-l, -a].
+p|  Przy bash -c przekazuj wartosci jako argumenty, nie wklejaj ich w kod.
+p|
+2|Literalna malpa
+p|  @@nazwa wypisuje tekst @nazwa.
+p|  W adresach typu user@host tekst zostaje bez zmian, gdy nie ma zmiennej host.",
+    })
+    out.push(section::Section {
+        title: "Listy",
+        category: "JĘZYK",
+        content: "p|
+1|Listy
+p|
+p|
+p|
+2|Skladnia
+C|% pliki = [a.txt, 'b c.txt', d.txt]
+c|% pliki += e.txt
+c|> ls *.log |> @linie[]      ;; jedna linia wyniku = jeden element
+c|
+c|@ f in @pliki
+c|    > wc -l @f
+c|done
+p|
+2|Zasady
+p|  Lista w komendzie (poza cudzyslowem) to osobny argument na element.
+p|  W cudzyslowie elementy sa laczone spacja.
+p|  @ x in @lista idzie po elementach, rowniez tych ze spacjami.
+p|  Lista przekazana do funkcji i zwrocona przez <- zostaje lista.",
+    })
+    out.push(section::Section {
+        title: "Warunki",
+        category: "JĘZYK",
+        content: "p|
+1|Warunki
+p|
+p|
+p|
+2|Porownania
+C|? @port == 22
+c|    ~> ssh
+c|?| @port == 80
+c|    ~> http
+c|?_
+c|    ~> inny port
+c|done
+p|
+2|Operatory
+p|  ==  !=  <  <=  >  >=  !  &&  ||
+p|  Porownania < <= > >= wymagaja liczb.
+p|  $( ) liczy tylko arytmetyke. Wynik komendy: > komenda |> @x.
+p|
+2|Status ostatniej komendy
+C|> test -f /etc/passwd
+c|? ok
+c|    ::green jest
+c|done
+c|? err
+c|    ::red brak
+c|done",
+    })
+    out.push(section::Section {
+        title: "Petle i switch",
+        category: "JĘZYK",
+        content: "p|
+1|Petle i switch
+p|
+p|
+p|
+2|For-in i while
+C|@ port in 22 80 443
+c|    ? @port == 80
+c|        continue
+c|    done
+c|    ~> Port: @port
+c|done
+c|
+c|% i: int = 0
+c|?~ @i < 10
+c|    $(@i + 1) -> @i
+c|    ? @i == 5
+c|        break
+c|    done
+c|done
+p|
+2|Switch
+C|? switch @os
+c|| linux
+c|    ~> Linux
+c|| *
+c|    ~> Inny: @os
+c|done
+p|
+2|Uwaga
+p|  Petla ?~ ma limit 100 000 iteracji.",
+    })
+    out.push(section::Section {
+        title: "Funkcje",
+        category: "JĘZYK",
+        content: "p|
+1|Funkcje
+p|
+p|
+p|
+2|Parametry i wynik
+C|: suma a b def
+c|    $(@a + @b) -> @w
+c|    <- @w
+c|done
+c|
+c|-- suma 2 3 |> @x
+c|~> Wynik: @x
+p|
+2|Zasady
+p|  Parametry sa lokalne. Zla liczba argumentow to blad.
+p|  <- zwraca wynik; odbierzesz go przez |> @zmienna.",
+    })
+    out.push(section::Section {
+        title: "Obsługa błędów",
+        category: "JĘZYK",
+        content: "p|
+1|Tryb scisly
+p|
+p|
+p|
+2|Co zatrzymuje skrypt
+p|  nieznana instrukcja (blad skladni z numerem linii),
+p|  niezdefiniowana zmienna, dzielenie przez zero, zla wartosc typu,
+p|  komenda zakonczona kodem innym niz 0.
+p|
+2|Jak obsluzyc porazke komendy
+C|> ping -c 1 host.invalid
+c|? err
+c|    ~> brak polaczenia
+c|done
+c|
+c|> grep wzorzec plik.txt || true
+p|
+2|Uwaga
+p|  Sam blok ? ok nie obsluguje porazki: dodaj ? err (moze byc pusty).
+p|  Nie dawaj || true przed ? ok, bo ? ok wykona sie zawsze.
+p|
+2|Sprzatanie: defer
+C|> mktemp -d |> @tmp
+c|defer
+c|    > rm -rf @tmp
+c|done
+p|  Blok wykona sie na koniec skryptu albo funkcji: takze po bledzie,
+p|  po exit i po Ctrl+C w trakcie komendy. Ostatni defer idzie pierwszy.
+p|  Nie wykona sie, gdy sam proces hl zostanie zabity (kill, SIGTERM).
+p|
+2|Sprawdzenie przed uruchomieniem
+C|hl check skrypt.hl
+p|  Wykrywa nieznane zmienne i funkcje, zla liczbe argumentow,
+p|  nieznane kanaly oraz break, continue i <- w zlym miejscu.
+p|  hl run nie uruchamia tej analizy sam.",
+    })
+    out.push(section::Section {
+        title: "Goroutines i kanały",
+        category: "JĘZYK",
+        content: "p|
+1|Goroutines i kanaly
+p|
+p|
+p|
+2|Skladnia
+C|:** wyniki
+c|
+c|:* skaner def
+c|    > hostname |> @h
+c|    *-- wyniki @h
+c|done
+c|
+c|*-- wyniki |> @x
+c|~> Odebrano: @x
+p|
+2|Zasady
+p|  :* uruchamia blok w osobnym procesie, wiec jego zmienne nie wracaja.
+p|  *-- k wartosc wysyla z goroutine, *-- k |> @x odbiera.
+p|  Skrypt czeka na goroutines przed zakonczeniem.
+p|  Zakleszczenie i blad goroutine koncza sie kodem 1.",
+    })
+    out.push(section::Section {
+        title: "Importy i biblioteki",
+        category: "JĘZYK",
+        content: "p|
+1|Importy
+p|
+p|
+p|
+2|Pliki
+C|<< utils.hl
+c|<< config.hl | produkcja    ;; detal w @_import_detail
+p|
+2|Biblioteki
+C|# <main/net>
+c|# <main/fs>
+c|# <main/sys>
+c|# <main/colors>
+c|# <bit/tui>
+c|# <github/user/repo>
+p|
+2|Sciezka bibliotek main
+p|  /usr/lib/HackerOS/Hacker-Lang/main-libs/",
+    })
+    return out
+end
