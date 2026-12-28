@@ -1,6 +1,4 @@
 #!/usr/bin/hl
-using <gen 2>
-
 // bash
 // grep
 // awk
@@ -10,7 +8,7 @@ using <gen 2>
 ;; HELP
 ;; ═══════════════════════════════════════════════════════════════════════════════
 : hlh_help def
-    ::bold hlh — Hacker Lang Helper (gen 2)
+    ::bold hlh — Hacker Lang Helper
     ::nl
     ~> Generator dokumentacji i "tłumacz" składni dla plików .hl
     ::nl
@@ -27,7 +25,7 @@ using <gen 2>
 done
 
 ;; ═══════════════════════════════════════════════════════════════════════════════
-;; DOC — wyciąga /// komentarze, using<gen>, importy << <* i % stałe → Markdown
+;; DOC — wyciąga /// komentarze, importy << <* i % stałe → Markdown
 ;; ═══════════════════════════════════════════════════════════════════════════════
 : hlh_doc def
     > test -f "@_hlh_file"
@@ -42,14 +40,11 @@ done
         out='@_hlh_out_path'
         if [ \"\$out\" != \"NONE\" ]; then exec > \"\$out\"; fi
         name=\$(basename \"\$f\")
-        gen=\$(grep -m1 -oE 'using[[:space:]]*<gen[[:space:]]*[0-9]+>' \"\$f\" | grep -oE '[0-9]+')
-        [ -z \"\$gen\" ] && gen='?'
         shebang='(brak)'
         head -n1 \"\$f\" | grep -q '^#!' && shebang=\$(head -n1 \"\$f\")
 
         echo \"# \$name\"
         echo
-        echo \"- **Gen:** gen \$gen\"
         echo \"- Shebang: \$shebang\"
         echo
 
@@ -110,24 +105,23 @@ done
             trimmed=\$(echo \"\$line\" | sed -E 's/^[[:space:]]+//')
             expl='(kod / wartość)'
             case \"\$trimmed\" in
-                'using <gen'*)                 expl='deklaracja wersji języka (gen)' ;;
                 '#!'*)                         expl='shebang — ścieżka do interpretera hl' ;;
                 ';;'*)                         expl='komentarz (linia)' ;;
                 '///'*)                        expl='komentarz dokumentacyjny (doc-comment)' ;;
                 '//'*)                         expl='deklaracja wymaganej zależności zewnętrznej' ;;
                 '<<'*)                         expl='import pojedynczego pliku modułu' ;;
-                '<\**)                         expl='import całego katalogu modułów' ;;
-                '%'*'='*)                      expl='deklaracja / przypisanie zmiennej (%%nazwa = wartość)' ;;
+                '<*'*)                          expl='import całego katalogu modułów' ;;
+                '%'*'='*)                      expl='deklaracja / przypisanie zmiennej (%nazwa = wartość)' ;;
                 ':'*'def')                     expl='początek definicji funkcji (: nazwa def ... done)' ;;
                 '::'*'def')                    expl='początek definicji funkcji areny (:: nazwa <rozmiar> def)' ;;
                 '::'*)                         expl='wywołanie funkcji / areny / builtinu (::nazwa)' ;;
                 '?~'*)                         expl='pętla while (?~ warunek ... done)' ;;
-                '?'*'switch'*)                 expl='początek instrukcji switch (? switch @zmienna)' ;;
+                '?'*'switch'*)                 expl='początek instrukcji switch (? switch @@zmienna)' ;;
                 '?'*)                          expl='blok warunkowy (? ok / ? err ... done)' ;;
                 '|'*)                          expl='gałąź (case) instrukcji switch' ;;
                 '@'*'in'*)                     expl='pętla for-in (@ zmienna in lista ... done)' ;;
-                '\$('*)                        expl='wyrażenie arytmetyczne \$( ... ) -> @wynik' ;;
-                '~>'*)                         expl='wypisanie tekstu na stdout (interpolacja @zmienna)' ;;
+                '\$('*)                        expl='wyrażenie arytmetyczne \$( ... ) -> @@wynik' ;;
+                '~>'*)                         expl='wypisanie tekstu na stdout (interpolacja @@zmienna)' ;;
                 '>>'*)                         expl='uruchomienie polecenia zewnętrznego (subprocess, fork+exec)' ;;
                 '/>'*)                         expl='uruchomienie wbudowanego narzędzia coreutils (bez forka)' ;;
                 '>'*)                          expl='uruchomienie polecenia zewnętrznego / test warunku' ;;
@@ -170,12 +164,16 @@ done
 ? ok
     % _hlh_out_path = @arg3
 done
+? err
+done
 
 > test "@argc" = "0"
 ;; sprawdz
 ? ok
     -- hlh_help
     > exit 0
+done
+? err
 done
 
 ? switch @_hlh_cmd
@@ -186,6 +184,8 @@ done
         ::red Podaj plik: hlh doc <plik.hl>
         > exit 1
     done
+    ? err
+    done
     -- hlh_doc
     > exit 0
 | translate
@@ -194,6 +194,8 @@ done
     ? ok
         ::red Podaj plik: hlh translate <plik.hl>
         > exit 1
+    done
+    ? err
     done
     -- hlh_translate
     > exit 0
