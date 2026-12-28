@@ -1,1 +1,85 @@
+% _hb_project = ""
+% _hb_lang = ""
+% _hb_system = ""
+% _hb_src_dir = .
+% HBUILD_TYPE = Release
 
+: hbuild_header def
+    ::hr 50
+    ::bold HBuild — budowanie projektu
+    ::hr 50
+done
+
+;; uzupełnia puste _hb_lang i _hb_system na podstawie plików w _hb_src_dir
+: hbuild_detect def
+    ? @_hb_system == ""
+        >> bash -c 'cd -- "$1" || exit 1; if [ -f Cargo.toml ]; then echo cargo; elif [ -f go.mod ]; then echo go; elif [ -f tsconfig.json ]; then echo tsc; elif [ -f CMakeLists.txt ]; then echo cmake; elif [ -f meson.build ]; then echo meson; elif [ -f Makefile ]; then echo make; fi' _ @_hb_src_dir |> @_hb_system
+    done
+    ? @_hb_lang == ""
+        ? @_hb_system == "cargo"
+            % _hb_lang = rust
+        ?| @_hb_system == "go"
+            % _hb_lang = go
+        ?| @_hb_system == "tsc"
+            % _hb_lang = ts
+        ?| @_hb_system == "meson"
+            % _hb_lang = vala
+        ?| @_hb_system == "cmake" || @_hb_system == "make"
+            % _hb_lang = cpp
+        done
+    done
+    ? @_hb_project == ""
+        >> bash -c 'cd -- "$1" && basename -- "$PWD"' _ @_hb_src_dir |> @_hb_project
+    done
+done
+
+: hbuild_info def
+    -- hbuild_detect
+    ~> Projekt:  @_hb_project
+    ~> Katalog:  @_hb_src_dir
+    ? @_hb_system == ""
+        ~> System:   nie wykryto
+    ?_
+        ~> Język:    @_hb_lang
+        ~> System:   @_hb_system
+        ~> Profil:   @HBUILD_TYPE
+    done
+done
+
+: hbuild_auto def
+    -- hbuild_detect
+    ? @_hb_system == "cargo"
+        ? @HBUILD_TYPE == "Debug"
+            >> cargo build --manifest-path @_hb_src_dir/Cargo.toml
+        ?_
+            >> cargo build --release --manifest-path @_hb_src_dir/Cargo.toml
+        done
+    ?| @_hb_system == "go"
+        >> bash -c 'cd -- "$1" && go build ./...' _ @_hb_src_dir
+    ?| @_hb_system == "tsc"
+        >> bash -c 'cd -- "$1" && tsc -p .' _ @_hb_src_dir
+    ?| @_hb_system == "cmake"
+        >> cmake -S @_hb_src_dir -B @_hb_src_dir/build -DCMAKE_BUILD_TYPE=@HBUILD_TYPE
+        >> cmake --build @_hb_src_dir/build
+    ?| @_hb_system == "meson"
+        >> bash -c 'cd -- "$1" && { [ -d build ] || meson setup build; } && meson compile -C build' _ @_hb_src_dir
+    ?| @_hb_system == "make"
+        >> make -C @_hb_src_dir
+    ?_
+        ::red hbuild: nie wykryto systemu budowania (ustaw _hb_system)
+        > false
+    done
+done
+
+: hbuild_run def
+    -- hbuild_detect
+    ? @_hb_system == "cargo"
+        >> cargo run --manifest-path @_hb_src_dir/Cargo.toml
+    ?| @_hb_system == "go"
+        >> bash -c 'cd -- "$1" && go run .' _ @_hb_src_dir
+    ?| @_hb_system == "tsc"
+        >> bash -c 'cd -- "$1" && node .' _ @_hb_src_dir
+    ?_
+        >> bash -c 'exe=$(find "$1/build" "$1" -maxdepth 1 -type f -perm -u+x -name "$2*" 2>/dev/null | head -n 1); [ -n "$exe" ] || { echo "hbuild: brak pliku wykonywalnego $2" >&2; exit 1; }; "$exe"' _ @_hb_src_dir @_hb_project
+    done
+done
