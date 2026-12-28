@@ -1,15 +1,5 @@
-;;; main/hacker.hl — Parser plikow .hacker (v1, v2, v3)
-;;; Instalacja: plik w /usr/lib/HackerOS/Hacker-Lang/main-libs/hacker.hl
-;;; Uzycie: # <main/hacker>
-;;;
-;;; Format .hacker:
-;;;   v1:  [ dowolna zawartosc ]
-;;;   v2:  [ naglowek  sekcja:  = wartosc  sekcja2:  = wartosc2 ]
-;;;   v3:  [ = naglowek  => typ  -> opis  --> plik ]
-using <gen 1>
-
 % HACKER_PARSER_LOADED  = true
-% HACKER_PARSER_VERSION = gen 1
+% HACKER_PARSER_VERSION = 1.0
 
 ;; ── Wykrywanie wersji pliku .hacker ──────────────────────────────────────────
 
@@ -23,20 +13,20 @@ using <gen 1>
         > exit 1
     done
 
-    ;; Sprawdz czy zawiera = (naglowek v3)
-    >> grep -q "^[[:space:]]*= " @_hacker_file
-    ? ok
-        % _hacker_version = 3
-    done
-
-    ;; Sprawdz czy zawiera sekcje z : (v2)
+    ;; od najogólniejszego: v1, potem v2 (sekcje z :), potem v3 (nagłówek =)
+    % _hacker_version = 1
     >> grep -q ":$" @_hacker_file
     ? ok
         % _hacker_version = 2
     done
-
-    ;; Domyslnie v1
-    % _hacker_version = 1
+    ? err
+    done
+    >> grep -q "^[[:space:]]*= " @_hacker_file
+    ? ok
+        % _hacker_version = 3
+    done
+    ? err
+    done
 done
 
 ;; ── Parser v1 ─────────────────────────────────────────────────────────────────
@@ -83,8 +73,7 @@ done
     ;; Uzycie: % _hacker_file = plik.hacker, -- hacker_parse
     -- hacker_detect_version
 
-    > test "@_hacker_version" = "3"
-    ? ok
+    ? @_hacker_version == 3
         ~> [.hacker v3]
         ~> Header:      
         -- hacker_parse_v3_header
@@ -94,17 +83,11 @@ done
         -- hacker_parse_v3_description
         ~> File:        
         -- hacker_parse_v3_file
-    done
-
-    > test "@_hacker_version" = "2"
-    ? ok
+    ?| @_hacker_version == 2
         ~> [.hacker v2]
         ~> Header:
         -- hacker_parse_v2_header
-    done
-
-    > test "@_hacker_version" = "1"
-    ? ok
+    ?_
         ~> [.hacker v1]
         -- hacker_parse_v1
     done
