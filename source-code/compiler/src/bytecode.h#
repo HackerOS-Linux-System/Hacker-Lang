@@ -10,7 +10,7 @@ use "std -> time" from "t"
 mod parser_ast
 
 pub let BC_MAGIC: string = "HLBC"
-pub let BC_VERSION: int = 4
+pub let BC_VERSION: int = 5
 pub let BC_SHEBANG: string = "#!/usr/bin/env -S /usr/bin/hl run"
 
 enum Op is
@@ -92,7 +92,7 @@ struct FuncEntry is
 end
 
 struct Module is
-    pub gen: int
+    pub source_text: string   ;; niepuste = VM tego nie obsłuży, wykonuje interpreter
     pub source_path: string
     pub compiled_at: int
     pub hl_version: string
@@ -105,9 +105,9 @@ struct Module is
     pub main_regs: int
 end
 
-pub fn module_new(source_path: string, gen: int) -> Module is
+pub fn module_new(source_path: string) -> Module is
     return Module {
-        gen: gen, source_path: source_path, compiled_at: t::now_ms() / 1000, hl_version: "gen 2",
+        source_text: "", source_path: source_path, compiled_at: t::now_ms() / 1000, hl_version: "1.0",
         strings: [], numbers: [], str_idx: map::Map::new(), num_idx: map::Map::new(),
         funcs: [], insns: [], main_regs: 0
     }
@@ -233,9 +233,10 @@ pub fn module_to_text(m: Module) -> string is
     let mut out: [string] = []
     out.push(BC_SHEBANG)
     out.push(BC_MAGIC + " " + to_string(BC_VERSION))
-    out.push("H gen=" + to_string(m.gen) + " compiled_at=" + to_string(m.compiled_at) + " version=" + esc(m.hl_version))
+    out.push("H compiled_at=" + to_string(m.compiled_at) + " version=" + esc(m.hl_version))
     out.push("P " + esc(m.source_path))
     out.push("R " + to_string(m.main_regs))
+    if m.source_text != "" is out.push("T " + esc(m.source_text)) end
     for s in m.strings is out.push("S " + esc(s)) end
     for n in m.numbers is out.push("N " + to_string(n)) end
     for f in m.funcs is out.push("F " + to_string(f.start) + " " + to_string(f.count) + " " + esc(f.name)) end
@@ -271,11 +272,11 @@ pub fn module_from_text(text: string, m: Module) -> string is
         let body: string = str::slice(l, 2, l.len())
         if tag == "H" is
             for kv in str::split_whitespace(body) is
-                if kv.starts_with("gen=") is m.gen = parser_ast::str_to_int_safe(str::slice(kv, 4, kv.len())) end
                 if kv.starts_with("compiled_at=") is m.compiled_at = parser_ast::str_to_int_safe(str::slice(kv, 12, kv.len())) end
                 if kv.starts_with("version=") is m.hl_version = unesc(str::slice(kv, 8, kv.len())) end
             end
         elsif tag == "P" is m.source_path = unesc(body)
+        elsif tag == "T" is m.source_text = unesc(body)
         elsif tag == "R" is m.main_regs = parser_ast::str_to_int_safe(body)
         elsif tag == "S" is m.strings.push(unesc(body))
         elsif tag == "N" is m.numbers.push(conv::str_to_float(body))
