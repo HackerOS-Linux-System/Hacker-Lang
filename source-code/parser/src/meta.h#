@@ -1,0 +1,82 @@
+use "std -> strings" from "str"
+mod parser_ast
+
+;; ── shebang ──────────────────────────────────────────────────────────────────
+struct ShebangInfo is
+    pub raw: string
+    pub interpreter: string
+    pub args: [string]
+    pub present: bool
+end
+
+pub fn shebang_parse(line: string) -> ShebangInfo is
+    let none: ShebangInfo = ShebangInfo { raw: "", interpreter: "", args: [], present: false }
+    if !line.starts_with("#!") is return none end
+    let parts: [string] = str::split_whitespace(str::slice(line, 2, line.len()))
+    if parts.len() == 0 is return none end
+    let mut args: [string] = []
+    let mut i: int = 1
+    while i < parts.len() is
+        args.push(parts[i])
+        i += 1
+    end
+    return ShebangInfo { raw: line, interpreter: parts[0], args: args, present: true }
+end
+
+pub fn shebang_is_hl(s: ShebangInfo) -> bool is
+    if s.interpreter.ends_with("hl") is return true end
+    return s.interpreter.ends_with("env") && s.args.len() > 0 && s.args[0] == "hl"
+end
+
+struct Preprocessed is
+    pub source: string
+    pub shebang: ShebangInfo
+end
+
+;; shebang zostaje zastąpiony pustą linią — numery linii się nie zmieniają
+pub fn preprocess(source: string) -> Preprocessed is
+    let mut sb: ShebangInfo = ShebangInfo { raw: "", interpreter: "", args: [], present: false }
+    let mut out: string = source
+    if source.starts_with("#!") is
+        let nl: int = source.index_of("\n")
+        if nl < 0 is
+            sb = shebang_parse(source)
+            out = ""
+        else is
+            sb = shebang_parse(str::slice(source, 0, nl))
+            out = str::slice(source, nl, source.len())
+        end
+    end
+    return Preprocessed { source: out, shebang: sb }
+end
+
+;; ── runtime extern ───────────────────────────────────────────────────────────
+pub fn runtime_from_str(s: string) -> parser_ast::ExternRuntime is
+    let t: string = str::to_lower(str::trim(s))
+    if t == "shell" || t == "sh" || t == "bash" is return parser_ast::ExternRuntime::RtShell end
+    if t == "python" || t == "python3" || t == "py" is return parser_ast::ExternRuntime::RtPython end
+    if t == "java" || t == "jar" || t == "jvm" is return parser_ast::ExternRuntime::RtJava end
+    if t == "so" || t == "dylib" || t == "native" is return parser_ast::ExternRuntime::RtSo end
+    return parser_ast::ExternRuntime::RtElf
+end
+
+pub fn runtime_name(r: parser_ast::ExternRuntime) -> string is
+    match r is
+        parser_ast::ExternRuntime::RtShell => return "shell"
+        parser_ast::ExternRuntime::RtPython => return "python"
+        parser_ast::ExternRuntime::RtJava => return "java"
+        parser_ast::ExternRuntime::RtElf => return "elf"
+        parser_ast::ExternRuntime::RtSo => return "so"
+    end
+    return "elf"
+end
+
+pub fn runtime_launcher(r: parser_ast::ExternRuntime) -> string is
+    match r is
+        parser_ast::ExternRuntime::RtShell => return "bash"
+        parser_ast::ExternRuntime::RtPython => return "python3"
+        parser_ast::ExternRuntime::RtJava => return "java"
+        _ => return ""
+    end
+    return ""
+end
