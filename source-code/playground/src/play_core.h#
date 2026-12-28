@@ -7,7 +7,6 @@ use "std -> strings" from "str"
 use "std -> conv" from "conv"
 mod parser_ast
 mod parser_parser
-mod parser_gen
 mod compiler_bytecode
 mod compiler_lower
 mod compiler_optimize
@@ -33,14 +32,14 @@ struct Play is
     pub steps: int
 end
 
-pub fn playground_version() -> string is return "2.0.0" end
+pub fn playground_version() -> string is return "1.0.0" end
 
 fn cstr(p: Play, idx: int) -> string is
     if idx >= 0 && idx < p.m.strings.len() is return p.m.strings[idx] end
     return ""
 end
 
-fn unsupported(p: Play, what: string) is
+fn pg_unsupported(p: Play, what: string) is
     p.err = what + " nie działa w przeglądarce (playground nie ma dostępu do systemu). Uruchom skrypt natywnie: hl run plik.hl"
 end
 
@@ -76,7 +75,7 @@ fn condition(p: Play, cond0: string) -> bool is
         end
     end
     if cond.starts_with("@") is return jit_runtime::is_truthy(jit_runtime::get_var(p.st, str::slice(cond, 1, cond.len()))) end
-    unsupported(p, "Warunek będący poleceniem powłoki")
+    pg_unsupported(p, "Warunek będący poleceniem powłoki")
     return false
 end
 
@@ -176,13 +175,13 @@ fn step(p: Play, pc: int) -> Sig is
         end
         jit_runtime::set_reg(st, i.b, jit_runtime::v_str(w[0]))
     elsif op == compiler_bytecode::Op::ExecCmd || op == compiler_bytecode::Op::ExecCapture is
-        unsupported(p, "Polecenie systemowe `" + text_of(p, i.a) + "`")
+        pg_unsupported(p, "Polecenie systemowe `" + text_of(p, i.a) + "`")
     elsif op == compiler_bytecode::Op::CallQuick is
-        unsupported(p, "Quick-funkcja `" + cstr(p, i.a) + "`")
+        pg_unsupported(p, "Quick-funkcja `" + cstr(p, i.a) + "`")
     elsif op == compiler_bytecode::Op::HackerOsCall is
-        unsupported(p, "Narzędzie HackerOS `" + cstr(p, i.a) + "`")
+        pg_unsupported(p, "Narzędzie HackerOS `" + cstr(p, i.a) + "`")
     else is
-        unsupported(p, "Ta instrukcja")
+        pg_unsupported(p, "Ta instrukcja")
     end
     return nx()
 end
@@ -224,16 +223,69 @@ fn call(p: Play, name_idx: int) is
     p.st.call_depth -= 1
 end
 
+;; konstrukcje, których VM playgroundu nie wykonuje; lepiej odmówić niż je po cichu pominąć
+fn missing_construct(nodes: [parser_ast::Node]) -> string is
+    for n in nodes is
+        let mut found: string = ""
+        match n is
+            parser_ast::Node::If(_) => found = "warunki `? a == b`"
+            parser_ast::Node::Break => found = "break"
+            parser_ast::Node::Defer(_) => found = "defer"
+            parser_ast::Node::ListAppend(_, _) => found = "listy"
+            parser_ast::Node::VarDecl(_, _, value) => is
+                match value is
+                    parser_ast::VarValue::VList(_) => found = "listy"
+                    _ => found = ""
+                end
+            end
+            parser_ast::Node::Continue => found = "continue"
+            parser_ast::Node::Return(_) => found = "`<-`"
+            parser_ast::Node::Goroutine(_, _) => found = "goroutines"
+            parser_ast::Node::Channel(_) => found = "kanały"
+            parser_ast::Node::ChannelOp(_, _, _) => found = "kanały"
+            parser_ast::Node::FuncDef(_, params, body) => is
+                if params.len() > 0 is found = "funkcje z parametrami"
+                else is found = missing_construct(body) end
+            end
+            parser_ast::Node::FuncCall(_, args, target) => if args != "" || target != "" is found = "wywołania z argumentami" end
+            parser_ast::Node::RepeatN(_, body) => found = missing_construct(body)
+            parser_ast::Node::Conditional(_, body) => found = missing_construct(body)
+            parser_ast::Node::ForIn(_, _, body) => found = missing_construct(body)
+            parser_ast::Node::WhileLoop(_, body) => found = missing_construct(body)
+            parser_ast::Node::Block(body) => found = missing_construct(body)
+            parser_ast::Node::MatchExpr(_, arms) => is
+                for a in arms is
+                    if found == "" is found = missing_construct(a.body) end
+                end
+            end
+            _ => found = ""
+        end
+        if found != "" is return found end
+    end
+    return ""
+end
+
 pub fn run_hl(source: string) -> RunResult is
     let meta: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
     if meta.err != "" is return RunResult { ok: false, output: "", error: meta.err, exit_code: 1 } end
-    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, "playground.hl", parser_gen::gen_number(meta.gen))
+    let miss: string = missing_construct(meta.nodes)
+    if miss != "" is
+        return RunResult { ok: false, output: "", error: "Playground nie obsługuje jeszcze: " + miss + " — uruchom skrypt przez `hl run`", exit_code: 1 }
+    end
+    let m: compiler_bytecode::Module = compiler_lower::lower_ast(meta.nodes, "playground.hl")
     compiler_optimize::optimize_module(m)
     let p: Play = Play { m: m, st: jit_runtime::state_new(m.main_regs + 16), err: "", out: "", steps: 0 }
-    jit_runtime::set_var(p.st, "HL_VERSION", jit_runtime::v_str("gen 2"))
+    jit_runtime::set_var(p.st, "HL_VERSION", jit_runtime::v_str("1.0"))
     jit_runtime::set_var(p.st, "HL_OS", jit_runtime::v_str("WebAssembly"))
-    jit_runtime::set_var(p.st, "HL_GEN", jit_runtime::v_str(to_string(m.gen)))
     block(p, 0, m.insns.len())
     if p.err != "" is return RunResult { ok: false, output: p.out, error: p.err, exit_code: 1 } end
     return RunResult { ok: true, output: p.out, error: "", exit_code: p.st.last_exit }
+end
+
+#[test]
+fn test_unsupported_is_reported() is
+    let r: RunResult = run_hl("% a = 1\n? @a == 2\n    ~> nie\ndone\n")
+    assert_true(!r.ok)
+    let ok: RunResult = run_hl("~> hej\n")
+    assert_true(ok.ok)
 end
