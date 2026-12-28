@@ -177,10 +177,10 @@ fn load_builtin(lib: string, env: core_env::Env) -> string is
         core_env::set_var(env, "JSON_LOADED", core_env::Value::VBool(true))
     elsif lib == "hk-parser" is
         core_env::set_var(env, "HK_PARSER_LOADED", core_env::Value::VBool(true))
-        setv(env, "HK_PARSER_VERSION", "gen 1")
+        setv(env, "HK_PARSER_VERSION", "1.0")
     elsif lib == "hacker" is
         core_env::set_var(env, "HACKER_PARSER_LOADED", core_env::Value::VBool(true))
-        setv(env, "HACKER_PARSER_VERSION", "gen 1")
+        setv(env, "HACKER_PARSER_VERSION", "1.0")
     else is
         return "Biblioteka main/" + lib + " nie znaleziona w " + MAIN_LIBS_DIR + " i brak wbudowanego fallbacku"
     end
