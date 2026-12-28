@@ -1,8 +1,3 @@
-;;; main/colors.hl — Kolory ANSI
-;;; /usr/lib/HackerOS/Hacker-Lang/main-libs/colors.hl
-using <gen 2>
-
-;; Tekst
 % COLOR_RED           = \033[31m
 % COLOR_GREEN         = \033[32m
 % COLOR_YELLOW        = \033[33m
