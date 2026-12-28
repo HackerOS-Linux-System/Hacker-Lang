@@ -3,7 +3,7 @@ using "2026"
 use "std -> strings" from "str"
 use "std -> fs" from "fs"
 mod parser_ast
-mod parser_gen
+mod parser_meta
 mod core_env
 mod core_sys
 mod core_config
@@ -31,9 +31,8 @@ end
 fn collect_args(env: core_env::Env) -> string is
     let mut out: string = ""
     let mut i: int = 0
-    while true is
+    while core_env::has_var(env, "_arg_" + to_string(i)) is
         let v: string = core_env::value_to_string(core_env::get_var(env, "_arg_" + to_string(i)))
-        if v == "" is break end
         out = out + " " + core_sys::sq(v)
         i += 1
     end
@@ -47,11 +46,11 @@ fn resolve_file(file: string, rt: parser_ast::ExternRuntime, env: core_env::Env)
     let cfg: core_hk::Hk = core_config::load_config()
     let in_libs: string = core_sys::path_join(core_config::effective_libs_dir(cfg), expanded)
     if fs::exists(in_libs) is return in_libs end
-    if parser_gen::runtime_name(rt) == "elf" is
+    if parser_meta::runtime_name(rt) == "elf" is
         let p: string = core_sys::which(expanded)
         if p != "" is return p end
     end
-    if parser_gen::runtime_name(rt) == "so" is
+    if parser_meta::runtime_name(rt) == "so" is
         for d in ["/usr/lib", "/usr/local/lib", "/lib"] is
             if fs::exists(d + "/" + expanded) is return d + "/" + expanded end
         end
@@ -69,7 +68,7 @@ pub fn run_extern(file: string, rt: parser_ast::ExternRuntime, env: core_env::En
     let pre: string = env_prefix(env)
     let path: string = resolve_file(file, rt, env)
     let cfg: core_hk::Hk = core_config::load_config()
-    let name: string = parser_gen::runtime_name(rt)
+    let name: string = parser_meta::runtime_name(rt)
     let mut cmd: string = ""
     if name == "shell" is
         if path != "" && !fs::exists(path) is
