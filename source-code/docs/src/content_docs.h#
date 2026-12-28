@@ -1,6 +1,6 @@
 mod section
 
-;; ── kategoria HL-DOCS (NOWE w 2.0.0) ─────────────────────────────────────────
+;; ── kategoria HL-DOCS  ─────────────────────────────────────────
 ;; Sekcja o samej przeglądarce — skróty, opcje i zmienne środowiskowe.
 ;; Format wierszy: patrz doc.h#.
 
@@ -12,7 +12,7 @@ pub fn docs_sections() -> [section::Section] is
         content: "p|
 1|hl-docs — przeglądarka dokumentacji
 p|
-p|Napisana w H# (od wersji 2.0.0; wcześniej Go + Bubble Tea), bez zależności
+p|Napisana w H# (wcześniej Go + Bubble Tea), bez zależności
 p|zewnętrznych — tryb raw, klawisze i rysowanie są w module tty/view.
 p|
 2|Uruchamianie
