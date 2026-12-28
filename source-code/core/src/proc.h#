@@ -1,0 +1,203 @@
+using "2026"
+;; core_proc — goroutines (`:*`, procesy przez fork) i kanały (`:**`, `*--`).
+;; Kanał to katalog z plikami-wiadomościami; odbiór przejmuje plik atomowym `mv`.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+mod core_sys
+
+extern static [c] is
+    fn fork() -> int
+    fn _exit(code: int)
+    fn waitpid(pid: int, status: int, opts: int) -> int
+    fn fflush(stream: int) -> int
+end
+
+struct Procs is
+    pub dir: string          ;; katalog roboczy (wspólny dla wszystkich goroutines)
+    pub pids: [int]          ;; dzieci TEGO procesu
+    pub names: [string]
+    pub inside: bool         ;; czy jesteśmy w goroutine
+    pub failed: bool
+end
+
+pub fn procs_new() -> Procs is
+    return Procs { dir: "", pids: [], names: [], inside: false, failed: false }
+end
+
+fn ensure_dir(p: Procs) is
+    if p.dir == "" is p.dir = core_sys::trim_nl(core_sys::run_capture("mktemp -d /tmp/hl-run.XXXXXX").out) end
+end
+
+pub fn flush() is
+    fflush(0)
+end
+
+;; 0 = jesteśmy w dziecku, >0 = rodzic, <0 = błąd
+pub fn spawn(p: Procs, name: string) -> int is
+    ensure_dir(p)
+    fflush(0)
+    let pid: int = fork()
+    if pid == 0 is
+        p.pids = []
+        p.names = []
+        p.inside = true
+        p.failed = false
+        return 0
+    end
+    if pid > 0 is
+        p.pids.push(pid)
+        p.names.push(name)
+    end
+    return pid
+end
+
+;; koniec goroutine: zapis statusu i wyjście z procesu
+pub fn leave(p: Procs, me: int, code: int) is
+    fs::write(p.dir + "/st." + to_string(me), to_string(code))
+    fflush(0)
+    _exit(code)
+end
+
+fn chan_dir(p: Procs, name: string) -> string is
+    return p.dir + "/ch_" + name
+end
+
+pub fn declare(p: Procs, name: string) is
+    ensure_dir(p)
+    core_sys::mkdir_p(chan_dir(p, name))
+end
+
+pub fn exists(p: Procs, name: string) -> bool is
+    return p.dir != "" && fs::is_dir(chan_dir(p, name))
+end
+
+pub fn send(p: Procs, name: string, value: string) is
+    let d: string = core_sys::sq(chan_dir(p, name))
+    core_sys::run_capture("t=$(mktemp " + d + "/.tmp.XXXXXX) && printf '%s' " + core_sys::sq(value) + " > \"$t\" && mv \"$t\" " + d + "/m.$(date +%s%N).$(basename \"$t\" | cut -c6-)")
+end
+
+fn take(p: Procs, name: string, me: int) -> [string] is
+    let d: string = chan_dir(p, name)
+    for f in core_sys::sort_strings(fs::list_dir(d)) is
+        if !f.starts_with("m.") is continue end
+        let claim: string = d + "/.got." + to_string(me) + "." + f
+        if core_sys::run_capture("mv " + core_sys::sq(d + "/" + f) + " " + core_sys::sq(claim) + " 2>/dev/null").code != 0 is continue end
+        let v: string = fs::read(claim)
+        fs::remove(claim)
+        return [v]
+    end
+    return []
+end
+
+fn status_of(p: Procs, pid: int) -> int is
+    let f: string = p.dir + "/st." + to_string(pid)
+    if !fs::exists(f) is return -1 end
+    return core_sys::to_i(fs::read(f))
+end
+
+;; zbiera zakończone dzieci; zwraca liczbę nadal działających
+pub fn reap(p: Procs) -> int is
+    let mut pids: [int] = []
+    let mut names: [string] = []
+    let mut i: int = 0
+    while i < p.pids.len() is
+        if waitpid(p.pids[i], 0, 1) == 0 is
+            pids.push(p.pids[i])
+            names.push(p.names[i])
+        else is
+            let st: int = status_of(p, p.pids[i])
+            if st != 0 is
+                p.failed = true
+                let mut why: string = "zakończyła się kodem " + to_string(st)
+                if st < 0 is why = "została przerwana" end
+                core_sys::eprint("\x1b[31m[hl :*]\x1b[0m goroutine '" + p.names[i] + "' " + why)
+            end
+        end
+        i += 1
+    end
+    p.pids = pids
+    p.names = names
+    return pids.len()
+end
+
+;; czy wszystkie goroutines czekają na kanał, który jest pusty (nikt już nic nie wyśle)
+fn all_blocked(p: Procs) -> bool is
+    let mut blocked: int = 0
+    for f in fs::list_dir(p.dir) is
+        if f.starts_with("wait.") is blocked += 1 end
+        if f.starts_with("ch_") is
+            for m in fs::list_dir(p.dir + "/" + f) is
+                if m.starts_with("m.") is return false end
+            end
+        end
+    end
+    return blocked >= p.pids.len()
+end
+
+;; "" = ok (wartość w out[0]), inaczej komunikat błędu
+pub fn receive(p: Procs, name: string, me: int, out: [string]) -> string is
+    let mark: string = p.dir + "/wait." + to_string(me)
+    let mut idle: int = 0
+    while true is
+        let got: [string] = take(p, name, me)
+        if got.len() > 0 is
+            if p.inside is fs::remove(mark) end
+            out.push(got[0])
+            return ""
+        end
+        if p.inside is
+            fs::write(mark, name)
+        else is
+            if reap(p) == 0 is
+                let last: [string] = take(p, name, me)
+                if last.len() > 0 is
+                    out.push(last[0])
+                    return ""
+                end
+                return "kanał '" + name + "': nic nie nadejdzie (żadna goroutine już nie działa)"
+            end
+            if all_blocked(p) is idle += 1 else is idle = 0 end
+            if idle > 25 is
+                kill_all(p)
+                return "kanał '" + name + "': zakleszczenie — wszystkie goroutines czekają"
+            end
+        end
+        core_sys::system("sleep 0.02")
+    end
+    return ""
+end
+
+pub fn kill_all(p: Procs) is
+    for pid in p.pids is
+        core_sys::system("kill " + to_string(pid) + " 2>/dev/null")
+        waitpid(pid, 0, 0)
+    end
+    p.pids = []
+    p.names = []
+    p.failed = true
+end
+
+;; czeka na dzieci; true = któraś się nie powiodła
+pub fn wait_all(p: Procs) -> bool is
+    let mut idle: int = 0
+    while reap(p) > 0 is
+        if !p.inside && all_blocked(p) is idle += 1 else is idle = 0 end
+        if idle > 25 is
+            core_sys::eprint("\x1b[31m[hl :*]\x1b[0m zakleszczenie — wszystkie goroutines czekają na kanał")
+            kill_all(p)
+        end
+        core_sys::system("sleep 0.02")
+    end
+    return p.failed
+end
+
+;; sprzątanie na końcu skryptu (tylko proces główny)
+pub fn finish(p: Procs) -> bool is
+    let bad: bool = wait_all(p)
+    if !p.inside && p.dir != "" is
+        core_sys::system("rm -rf " + core_sys::sq(p.dir))
+        p.dir = ""
+    end
+    p.failed = false
+    return bad
+end
