@@ -4,23 +4,13 @@ mod view
 mod styles
 
 ;; ── hl-docs — przeglądarka dokumentacji Hacker Lang (H# + TUI) ───────────────
-;; Wersja treści/aplikacji niezależna od wersji samego Hacker Lang (HL_VERSION/
-;; HL_GEN w interpreterze) — podbijana przy każdym większym rozszerzeniu.
-;;   1.1.0  kategoria JIT
-;;   1.1.1  dispatch O(1) + ponawianie prób
-;;   1.1.2  wątkowanie skoków (compiler) + ponowne użycie kontekstu Cranelift (jit)
-;;   1.2.0  trace linking, pomijanie zbędnych load'ów, ograniczony inlining CallFunc
-;;   1.2.1  mysz domyślnie WYŁĄCZONA (strzałki nie reagowały w kontenerach/SSH)
-;;   2.0.0  przepisane z Go + Bubble Tea na H# (własny tryb raw, bez zależności);
-;;          menu z przewijaniem, wyszukiwanie na żywo z polskimi znakami,
-;;          wyszukiwanie po tekście bez kodów ANSI, kategoria HL-DOCS,
-;;          pasek postępu przewijania, profile kolorów (truecolor/256/NO_COLOR)
+;; Wersja przeglądarki (od 1.0.0 wspólna numeracja z Hacker Lang).
 
 extern static [c] is
     fn exit(code: int) -> int
 end
 
-fn docs_version() -> string is return "2.0.0" end
+fn docs_version() -> string is return "1.0.0" end
 
 fn usage() is
     write("hl-docs " + docs_version() + " — dokumentacja Hacker Lang (TUI)")
