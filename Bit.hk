@@ -1,6 +1,6 @@
 [package]
 -> name        => hacker-lang
--> version     => 2.0.0
+-> version     => 1.0.0
 -> description => Hacker Lang (hl) — język skryptowy HackerOS, przepisany na H# + bit.io
 -> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
 -> license     => MPL-2.0
