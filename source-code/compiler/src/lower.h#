@@ -87,6 +87,13 @@ fn lower_part(l: Lw, p: parser_ast::StringPart) -> int is
             emit(l, ins(compiler_bytecode::Op::ToString, sd, dst, 0, 0))
             return sd
         end
+        parser_ast::StringPart::GluedVar(name) => is
+            let dst: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, name), 0, 0))
+            let sd: int = alloc_reg(l)
+            emit(l, ins(compiler_bytecode::Op::ToString, sd, dst, 0, 0))
+            return sd
+        end
         parser_ast::StringPart::DynVar(inner) => is
             let nr: int = lower_parts(l, inner)
             let dst: int = alloc_reg(l)
@@ -330,7 +337,7 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
         end
         parser_ast::Node::WhileLoop(cond, body) => is
             let start: int = cur(l)
-            let cr: int = lower_parts(l, cond)
+            let cr: int = lower_parts(l, parser_ast::parse_string_parts(cond))
             let br: int = alloc_reg(l)
             emit(l, ins(compiler_bytecode::Op::Truthy, br, cr, 0, 0))
             let ph: int = jump_ph(l, true, br)
@@ -358,7 +365,7 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
             let after: int = cur(l)
             for off in exits is patch(l, off, after) end
         end
-        parser_ast::Node::FuncDef(name, body) => is
+        parser_ast::Node::FuncDef(name, _, body) => is
             let skip: int = jump_ph(l, false, 0)
             let start: int = cur(l)
             lower_nodes(l, body)
@@ -367,7 +374,7 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
             patch(l, skip, end_)
             l.m.funcs.push(compiler_bytecode::FuncEntry { name: name, start: start, count: end_ - start })
         end
-        parser_ast::Node::FuncCall(name) => emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, name), 0, 0, 0))
+        parser_ast::Node::FuncCall(name, _, _) => emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, name), 0, 0, 0))
         parser_ast::Node::QuickCall(name, args) => is
             let ar: int = lower_parts(l, args)
             let dst: int = alloc_reg(l)
@@ -438,16 +445,6 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
         parser_ast::Node::DirImport(path) => is
             exec_plain(l, load_str(l, "__hl_dirimport__ " + path))
         end
-        parser_ast::Node::Goroutine(_, body) => lower_nodes(l, body)
-        parser_ast::Node::Channel(name) => is
-            let r: int = load_str(l, "")
-            set_var(l, "__chan_" + name, r)
-        end
-        parser_ast::Node::ChannelOp(name) => is
-            let dst: int = alloc_reg(l)
-            emit(l, ins(compiler_bytecode::Op::GetVar, dst, cs(l, "__chan_" + name), 0, 0))
-            emit(l, ins(compiler_bytecode::Op::Print, dst, 0, 0, 0))
-        end
         parser_ast::Node::Block(nodes) => lower_nodes(l, nodes)
         parser_ast::Node::ArenaFuncDef(name, _, body) => is
             let skip: int = jump_ph(l, false, 0)
@@ -493,8 +490,100 @@ fn runtime_name(r: parser_ast::ExternRuntime) -> string is
     return "elf"
 end
 
-pub fn lower_ast(nodes: [parser_ast::Node], source_path: string, gen: int) -> compiler_bytecode::Module is
-    let l: Lw = Lw { m: compiler_bytecode::module_new(source_path, gen), reg: 0 }
+;; ── co VM wykona identycznie jak interpreter ─────────────────────────────────
+;; VM/JIT ma przyspieszać czyste pętle liczbowe. Wszystko, co może zakończyć się
+;; błędem albo dotyka systemu, idzie przez interpreter (tryb ścisły).
+fn is_num_var(known: [string], word: string) -> bool is
+    let t: string = str::trim(word)
+    if parser_ast::is_float_str(t) is return true end
+    return t.starts_with("@") && known.contains(str::slice(t, 1, t.len()))
+end
+
+fn safe_expr(known: [string], e: string) -> bool is
+    let mut word: string = ""
+    let mut need_value: bool = true
+    let mut depth: int = 0
+    let mut i: int = 0
+    while i <= e.len() is
+        let mut c: int = 32
+        if i < e.len() is c = byte_at(e, i) end
+        let sep: bool = c == 32 || c == 9 || c == 43 || c == 45 || c == 42 || c == 40 || c == 41
+        if !sep is word = word + str_from_byte(c)
+        else is
+            if word != "" is
+                if !need_value || !is_num_var(known, word) is return false end
+                need_value = false
+                word = ""
+            end
+            if i < e.len() && (c == 43 || c == 45 || c == 42) is
+                if need_value is return false end
+                need_value = true
+            elsif c == 40 is
+                if !need_value is return false end
+                depth += 1
+            elsif c == 41 is
+                if need_value || depth == 0 is return false end
+                depth -= 1
+            end
+        end
+        i += 1
+    end
+    return !need_value && depth == 0
+end
+
+fn safe_cond(known: [string], cond: string) -> bool is
+    let w: [string] = str::split_whitespace(cond)
+    if w.len() != 3 is return false end
+    if w[1] != "<" && w[1] != "<=" && w[1] != ">" && w[1] != ">=" is return false end
+    return is_num_var(known, w[0]) && is_num_var(known, w[2])
+end
+
+fn safe_nodes(known: [string], nodes: [parser_ast::Node]) -> bool is
+    for n in nodes is
+        match n is
+            parser_ast::Node::SourceLine(_) => alloc_noop()
+            parser_ast::Node::LineComment(_) => alloc_noop()
+            parser_ast::Node::DocComment(_) => alloc_noop()
+            parser_ast::Node::BlockComment(_) => alloc_noop()
+            parser_ast::Node::VarDecl(name, _, v) => is
+                match v is
+                    parser_ast::VarValue::VInt(_) => known.push(name)
+                    _ => return false
+                end
+            end
+            parser_ast::Node::Arithmetic(e, assign) => is
+                if !safe_expr(known, e) is return false end
+                if assign != "" is known.push(assign) end
+            end
+            parser_ast::Node::Print(parts) => is
+                for p in parts is
+                    match p is
+                        parser_ast::StringPart::Literal(_) => alloc_noop()
+                        parser_ast::StringPart::Var(v) => if !known.contains(v) is return false end
+                        parser_ast::StringPart::GluedVar(_) => return false
+                        parser_ast::StringPart::DynVar(_) => return false
+                    end
+                end
+            end
+            parser_ast::Node::WhileLoop(cond, body) => is
+                if !safe_cond(known, cond) is return false end
+                let mut inner: [string] = []
+                for k in known is inner.push(k) end
+                if !safe_nodes(inner, body) is return false end
+            end
+            _ => return false
+        end
+    end
+    return true
+end
+
+pub fn vm_safe(nodes: [parser_ast::Node]) -> bool is
+    let known: [string] = []
+    return safe_nodes(known, nodes)
+end
+
+pub fn lower_ast(nodes: [parser_ast::Node], source_path: string) -> compiler_bytecode::Module is
+    let l: Lw = Lw { m: compiler_bytecode::module_new(source_path), reg: 0 }
     lower_nodes(l, nodes)
     emit(l, ins(compiler_bytecode::Op::Return, -1, 0, 0, 0))
     l.m.main_regs = l.reg
