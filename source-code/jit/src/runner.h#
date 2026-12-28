@@ -7,6 +7,7 @@ use "bit -> colors" from "colors"
 mod parser_ast
 mod core_sys
 mod core_env
+mod core_exec
 mod compiler_bytecode
 mod compiler_cache
 mod compiler_lib
@@ -23,7 +24,23 @@ pub fn inject_args_vm(vm: jit_interpreter::Vm, args: [string]) is
 end
 
 ;; kod wyjścia; błąd w `err` (przez tablicę 1-elementową)
+;; moduł ze źródłem: interpreter (ta sama semantyka co `hl run`)
+fn run_source_module(m: compiler_bytecode::Module, args: [string], err: [string]) -> int is
+    let env: core_env::Env = core_env::env_new()
+    core_env::set_var(env, "argc", core_env::Value::VNum(args.len() + 0.0))
+    let mut i: int = 0
+    while i < args.len() is
+        core_env::set_var(env, "arg" + to_string(i), core_env::Value::VStr(args[i]))
+        i += 1
+    end
+    core_env::set_var(env, "HL_SCRIPT", core_env::Value::VStr(m.source_path))
+    let r: core_exec::ExecRes = core_exec::run_source(m.source_text, env)
+    if r.fatal != "" is err.push(r.fatal) end
+    return r.code
+end
+
 pub fn run_module(m: compiler_bytecode::Module, args: [string], err: [string]) -> int is
+    if m.source_text != "" is return run_source_module(m, args, err) end
     let vm: jit_interpreter::Vm = jit_interpreter::vm_new(m)
     inject_args_vm(vm, args)
     let code: int = jit_interpreter::vm_run(vm)
@@ -33,7 +50,7 @@ pub fn run_module(m: compiler_bytecode::Module, args: [string], err: [string]) -
 end
 
 pub fn run_bc_file(path: string, args: [string], err: [string]) -> int is
-    let m: compiler_bytecode::Module = compiler_bytecode::module_new(path, 2)
+    let m: compiler_bytecode::Module = compiler_bytecode::module_new(path)
     let e: string = compiler_cache::read_bc_file(path, m)
     if e != "" is
         err.push(e)
@@ -50,12 +67,13 @@ pub fn run_hl_file(path: string, args: [string], err: [string]) -> int is
         err.push("compile: " + c.error)
         return 1
     end
-    let m: compiler_bytecode::Module = compiler_bytecode::module_new(c.path, 2)
+    let m: compiler_bytecode::Module = compiler_bytecode::module_new(c.path)
     let e: string = compiler_cache::read_bc_file(c.path, m)
     if e != "" is
         err.push("compile: " + e)
         return 1
     end
+    if m.source_text != "" is return run_source_module(m, args, err) end
     let vm: jit_interpreter::Vm = jit_interpreter::vm_new(m)
     inject_args_vm(vm, args)
     jit_runtime::set_var(vm.st, "HL_SCRIPT", jit_runtime::v_str(path))
