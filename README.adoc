@@ -1,5 +1,6 @@
-= Hacker Lang (HL) — gen 2
+= Hacker Lang (HL)
 HackerOS Team <hackeros068@gmail.com>
+v1.0
 :toc:
 :toc-title: Spis treści
 :toclevels: 3
@@ -8,7 +9,7 @@ HackerOS Team <hackeros068@gmail.com>
 :lang: pl
 
 [.lead]
-Hacker Lang to natywny język skryptowy HackerOS — interpretowany przez pipeline JIT (AST → bytecode → kod maszynowy Cranelift), z własną składnią operatorową, managerem pakietów *bit* i bezpośrednim dostępem do API HackerOS.
+Hacker Lang to natywny język skryptowy HackerOS — interpretowany (opcjonalnie bytecode + JIT Cranelift), z własną składnią operatorową, managerem pakietów *bit* i bezpośrednim dostępem do API HackerOS.
 
 [WARNING]
 ====
@@ -19,138 +20,106 @@ Hacker Lang działa **wyłącznie na HackerOS**. Binarka `hl` jest wbudowana w s
 
 [source]
 ----
-.hl source  ──parse──►  AST  ──lower──►  .bc bytecode  ──JIT──►  kod maszynowy
-                                              │
-                              ~/.hackeros/hacker-lang/cache/
-                              (max 30 plików, auto-cleanup)
+hl run plik.hl          .hl ──parse──► AST ──► interpreter
+hl run --jit plik.hl    .hl ──parse──► AST ──lower──► bytecode ──► VM + Cranelift
 ----
 
-Domyślnie `hl run plik.hl`:
+VM i JIT obsługują czyste pętle numeryczne. Skrypty z komendami, funkcjami,
+warunkami itd. wykonuje interpreter, także gdy są uruchamiane z `.bc`.
 
-1. Parsuje `.hl` → AST
-2. Kompiluje AST → zoptymalizowany `.bc` (Cranelift IR bytecode)
-3. Cachuje `.bc` w `~/.hackeros/hacker-lang/cache/` (hash źródła + mtime)
-4. Uruchamia `.bc` przez interpreter bytecode + JIT engine (Cranelift)
-5. Gorące pętle/funkcje (≥50 wywołań) są kompilowane do natywnego kodu maszynowego
+== Składnia
 
-== Składnia — gen 2 (domyślny)
+Komentarz `;;` pisz w osobnej linii po `~>`: wszystko za `~>` jest wypisywane.
 
 === Print
 
 [source,hl]
 ----
 ~> Tekst z interpolacją @zmiennej
+;; literalne @nazwa
+~> @@nazwa
 ----
 
 === Komendy
 
 [source,hl]
 ----
->   komenda            # zwykła
-^>  komenda            # sudo
-->  komenda            # izolacja namespace
-^-> komenda            # sudo + izolacja
->>  komenda @var       # z interpolacją zmiennych
-^>> komenda @var       # interpolacja + sudo
-->> komenda @var       # interpolacja + izolacja
-*>  komenda            # przez hsh -c (HackerOS shell)
-&   komenda            # w tle (non-blocking), PID → @_bg_pid
+>   komenda            ;; zwykła
+^>  komenda            ;; sudo
+->  komenda            ;; izolacja namespace
+^-> komenda            ;; sudo + izolacja
+>>  komenda @var       ;; z interpolacją zmiennych
+^>> komenda @var       ;; interpolacja + sudo
+->> komenda @var       ;; interpolacja + izolacja
+*>  komenda            ;; przez hsh -c (HackerOS shell)
+&   komenda            ;; w tle (non-blocking), PID → @_bg_pid
 ----
 
 === Zmienne
 
 [source,hl]
 ----
-% nazwa = wartosc           # gen 1 — bez typu
-% nazwa: int   = 42         # gen 2 — int
-% nazwa: float = 3.14       # gen 2 — float
-% nazwa: str   = tekst      # gen 2 — string
-% nazwa: bool  = true       # gen 2 — bool
-@nazwa                      # odwołanie do zmiennej
+% nazwa = wartosc           ;; bez typu
+% port: int   = 22
+% czas: float = 3.14
+% opis: str   = tekst
+% ok: bool    = true
+@nazwa                      ;; odwołanie do zmiennej
 ----
 
-=== Arytmetyka natywna (gen 2)
+Wartość, która nie pasuje do typu, jest błędem.
 
-[source,hl]
-----
-$( 2 + 2 )           -> @wynik    # oblicz i zapisz do zmiennej
-$( @a * @b + 10 )    -> @res      # z interpolacją zmiennych
-% x: int = $( 100 / 4 )           # jako wartość zmiennej
-----
-
-=== Pipe do zmiennej (gen 2)
+`@zmienna` w komendzie to *zawsze jeden argument* i nigdy nie jest wykonywana
+jako kod powłoki, także gdy zawiera spacje, `;` czy `$( )`:
 
 [source,hl]
 ----
-> hostname       |> @host     # wynik komendy → zmienna
-> uname -r       |> @kernel
-^> id -u         |> @uid      # sudo pipe
+% plik = moje notatki; rm -rf x
+>> ls -l @plik               ;; jedna nazwa pliku, nic więcej
+>> bash -c 'wc -c "$1"' _ @plik   ;; do bash -c przekazuj argumentem, nie wklejaj w kod
 ----
 
-=== Export
+Tekst `user@host` zostaje bez zmian, jeśli zmienna `host` nie istnieje.
+
+=== Tryb ścisły
+
+Skrypt zatrzymuje się z numerem linii, gdy trafi na:
+
+* nieznaną instrukcję (błąd składni, zanim cokolwiek się wykona),
+* niezdefiniowaną zmienną,
+* dzielenie przez zero albo nie-liczbę w `$( )`,
+* komendę zakończoną kodem innym niż 0, której nikt nie obsłużył.
+
+Porażkę komendy obsługuje następująca po niej instrukcja `? err` (także po bloku `? ok`) albo `|| true`.
+Sam `? ok` nie wystarcza: porażka zatrzyma skrypt. Pusty `? err` / `done` jest dozwolony.
+Nie dawaj `|| true` przed `? ok`, bo wtedy `? ok` wykona się zawsze.
 
 [source,hl]
 ----
-=> EDITOR = nvim
-=> PATH [
-| /usr/local/bin
-| /usr/bin
-| /usr/lib/HackerOS
-]
-----
-
-=== Pętle (gen 2)
-
-[source,hl]
-----
-@ item in wartosc1 wartosc2 wartosc3   # for-in
-    ~> element: @item
+> ping -c 1 host.invalid
+? err
+    ~> brak połączenia
 done
 
-@ cmd in @lista_komend                 # for-in ze zmiennej
-    ::which @cmd
-done
-
-?~ @licznik < 10                       # while
-    $( @licznik + 1 ) -> @licznik
-done
-----
-
-=== Switch/case (gen 2)
-
-[source,hl]
-----
-? switch @zmienna
-| linux
-    ::green Linux!
-| windows
-    ::yellow Windows!
-| *
-    ~> nieznany: @zmienna
-done
-----
-
-=== Pętla N razy
-
-[source,hl]
-----
-_10 > hacker update
-_5  ~> powtórzenie
-_3  ::green OK
-----
-
-=== Funkcje
-
-[source,hl]
-----
-: nazwa def
-    ~> ciało funkcji
-done
-
--- nazwa     # wywołanie
+> grep wzorzec plik.txt || true
 ----
 
 === Warunki
+
+[source,hl]
+----
+? @port == 22
+    ~> ssh
+?| @port == 80
+    ~> http
+?_
+    ~> inny port
+done
+----
+
+Operatory: `==` `!=` `<` `\<=` `>` `>=` `!` `&&` `||`. Porównania `<` `>` wymagają liczb.
+
+Status ostatniej komendy:
 
 [source,hl]
 ----
@@ -163,23 +132,131 @@ done
 done
 ----
 
-=== Goroutines i Channels (gen 1+2)
+=== Arytmetyka
 
 [source,hl]
 ----
-:** kanal          # zadeklaruj kanał
-
-:* nazwa def       # goroutine z nazwą (gen 2)
-    > jakies_zadanie
-    *-- kanal
-done
-
-:*                 # goroutine anonimowa (gen 1)
-    > inne_zadanie
-done
-
-*-- kanal          # odbierz z kanału
+$( 2 + 2 )           -> @wynik    ;; + - * / % ** i nawiasy
+$( @a * @b + 10 )    -> @res
+% x: int = $( 100 / 4 )
 ----
+
+`$( )` liczy tylko arytmetykę. Wynik komendy pobiera się przez `> komenda |> @x`.
+
+=== Listy
+
+[source,hl]
+----
+% pliki = [a.txt, "b c.txt", d.txt]
+% pliki += e.txt
+> ls / |> @linie[]            ;; jedna linia wyniku = jeden element
+
+@ f in @pliki
+    ~> plik: @f
+done
+
+% flagi = [-l, -a]
+> ls @flagi                   ;; dwa argumenty: -l i -a
+----
+
+Lista w komendzie poza cudzysłowem to osobny argument na każdy element, w cudzysłowie
+elementy są łączone spacją. Zwykła zmienna `% flagi = -l -a` to nadal jeden argument.
+
+=== Sprzątanie: `defer`
+
+[source,hl]
+----
+> mktemp -d |> @tmp
+defer
+    > rm -rf @tmp
+done
+----
+
+Blok wykonuje się na końcu skryptu albo funkcji, także po błędzie, po `exit` i po Ctrl+C
+w trakcie komendy; ostatni zarejestrowany idzie pierwszy. Widzi wartości zmiennych z chwili
+rejestracji. *Nie* wykona się, gdy zabity zostanie sam proces `hl` (np. `kill`, SIGTERM).
+
+=== Pipe do zmiennej i export
+
+[source,hl]
+----
+> hostname       |> @host     ;; wynik komendy → zmienna
+^> id -u         |> @uid
+
+=> EDITOR = nvim
+=> PATH [
+| /usr/local/bin
+| /usr/bin
+| /usr/lib/HackerOS
+]
+----
+
+=== Pętle
+
+[source,hl]
+----
+@ item in wartosc1 wartosc2 wartosc3   ;; for-in
+    ~> element: @item
+done
+
+?~ @licznik < 10                       ;; while
+    $( @licznik + 1 ) -> @licznik
+    ? @licznik == 5
+        break                          ;; działa też: continue
+    done
+done
+
+;; N razy
+_5  ~> powtórzenie
+----
+
+=== Switch/case
+
+[source,hl]
+----
+? switch @zmienna
+| linux
+    ::green Linux!
+| *
+    ~> nieznany: @zmienna
+done
+----
+
+=== Funkcje
+
+[source,hl]
+----
+: suma a b def              ;; parametry są lokalne
+    $( @a + @b ) -> @w
+    <- @w                   ;; wynik
+done
+
+-- suma 2 3 |> @x
+;; 5
+~> @x
+----
+
+Zła liczba argumentów jest błędem.
+
+=== Goroutines i kanały
+
+`:*` uruchamia blok równolegle w osobnym procesie, więc zmienne ustawione w środku
+nie wracają do skryptu. Dane przekazuje się kanałami.
+
+[source,hl]
+----
+:** wyniki                  ;; zadeklaruj kanał
+
+:* skaner def               ;; goroutine z nazwą (`:*` — anonimowa)
+    > hostname |> @h
+    *-- wyniki @h           ;; wyślij
+done
+
+*-- wyniki |> @x            ;; odbierz (czeka)
+~> @x
+----
+
+Skrypt czeka na goroutines przed zakończeniem. Zakleszczenie albo błąd goroutine kończą go kodem 1.
 
 === Import pliku
 
@@ -189,7 +266,7 @@ done
 << config.hl | szczegol
 ----
 
-=== HackerOS API (gen 2)
+=== HackerOS API
 
 [source,hl]
 ----
@@ -244,16 +321,16 @@ Usunięte z API: `hpkg`, `anvil`, `hbuild`, `lpm`, `ulb` oraz `eiq` (zastąpione
 
 [source,hl]
 ----
-// curl             # deklaracja zależności (auto-install)
+// curl             ;; deklaracja zależności (auto-install)
 // nmap
 
-# <main/net>        # biblioteka standardowa (.hl)
+# <main/net>        ;; biblioteka standardowa (.hl)
 # <main/colors>
 # <main/progress-bar>
 # <main/json>
-# <main/hk-parser>  # parser .hk (HackerOS Config)
-# <main/hacker>     # parser .hacker v1/v2/v3
-# <bit/hashlib>     # biblioteka bit (.so)
+# <main/hk-parser>  ;; parser .hk (HackerOS Config)
+# <main/hacker>     ;; parser .hacker v1/v2/v3
+# <bit/hashlib>     ;; biblioteka bit (.so)
 # <github/user/repo> # GitHub
 ----
 
@@ -269,69 +346,80 @@ Stara składnia jest kompatybilna: `# <std/net>` → `main/net`,
 
 [source,hl]
 ----
-::upper  tekst      # → TEKST
-::lower  tekst      # → tekst
-::len    tekst      # → długość
-::trim   tekst      # → bez białych znaków
-::rev    tekst      # → tskset
-::replace @t s d    # zamień s→d
-::contains @t sub   # exit 0/1
-::split  @t :       # podziel
-::abs    -42        # wartość bezwzgl.
-::ceil   3.2        # → 4
-::floor  3.9        # → 3
-::round  3.5        # → 4
-::max    10 20      # → 20
-::min    10 20      # → 10
-::rand              # 0-99
-::env    HOME       # zmienna środow.
-::date              # RRRR-MM-DD
-::time              # GG:MM:SS
-::pid               # PID procesu
-::which  curl       # ścieżka narzędzia
-::exists /etc/file  # exit 0/1
-::isdir  /tmp       # exit 0/1
+::upper  tekst      ;; → TEKST
+::lower  tekst      ;; → tekst
+::len    tekst      ;; → długość
+::trim   tekst      ;; → bez białych znaków
+::rev    tekst      ;; → tskset
+::replace @t s d    ;; zamień s→d
+::contains @t sub   ;; exit 0/1
+::split  @t :       ;; podziel
+::abs    -42        ;; wartość bezwzgl.
+::ceil   3.2        ;; → 4
+::floor  3.9        ;; → 3
+::round  3.5        ;; → 4
+::max    10 20      ;; → 20
+::min    10 20      ;; → 10
+::rand              ;; 0-99
+::env    HOME       ;; zmienna środow.
+::date              ;; RRRR-MM-DD
+::time              ;; GG:MM:SS
+::pid               ;; PID procesu
+::which  curl       ;; ścieżka narzędzia
+::exists /etc/file  ;; exit 0/1
+::isdir  /tmp       ;; exit 0/1
 ::isfile /etc/hosts # exit 0/1
-::basename /a/b.c   # → b.c
-::dirname  /a/b.c   # → /a
-::read   plik.txt   # wyświetl zawartość
-::set    n wartosc  # ustaw zmienną
-::get    n          # pobierz zmienną
-::type   n          # typ zmiennej
-::unset  n          # usuń zmienną
-::nl                # pusta linia
-::hr     40         # ────────────
-::bold   tekst      # pogrubiony
-::red    tekst      # czerwony
-::green  tekst      # zielony
-::yellow tekst      # żółty
-::cyan   tekst      # cyjanowy
+::basename /a/b.c   ;; → b.c
+::dirname  /a/b.c   ;; → /a
+::read   plik.txt   ;; wyświetl zawartość
+::set    n wartosc  ;; ustaw zmienną
+::get    n          ;; pobierz zmienną
+::type   n          ;; typ zmiennej
+::unset  n          ;; usuń zmienną
+::nl                ;; pusta linia
+::hr     40         ;; ────────────
+;; pogrubiony
+::bold   tekst
+;; czerwony
+::red    tekst
+;; zielony
+::green  tekst
+;; żółty
+::yellow tekst
+;; cyjanowy
+::cyan   tekst
 ----
 
 == CLI — binarka `hl`
 
 [source,bash]
 ----
-hl plik.hl                  # uruchom skrypt (JIT pipeline)
-hl run plik.hl              # jawna forma (JIT pipeline)
-hl run plik.bc              # uruchom bytecode bezpośrednio przez JIT
-hl run --no-jit plik.hl     # wymuś tree-walk interpreter (debug)
+hl plik.hl                  # uruchom skrypt
+hl run plik.hl              # jawna forma
+hl run plik.bc              # uruchom skompilowany .bc
+hl run --jit plik.hl        # bytecode + Cranelift
 hl compile plik.hl          # .hl → plik.bc (bytecode, do katalogu źródłowego)
-hl check plik.hl            # sprawdź składnię + linter
-hl check --meta plik.hl     # + gen i shebang
+hl check plik.hl            # składnia, linter i analiza przed uruchomieniem
+hl check --meta plik.hl     # + shebang i metadane
 hl ast plik.hl              # AST jako JSON
 hl repl                     # REPL interaktywny
 hl shell                    # HL jako powłoka systemowa
 hl exec nazwa               # uruchom skrypt systemowy
 hl search fraza             # szukaj skryptów systemowych
 hl search all               # wylistuj wszystkie
-hl gen-info plik.hl         # gen + shebang + węzły AST
 hl docs                     # dokumentacja TUI
 hl clean                    # wyczyść cache .bc + bibliotek
 hl cache-info               # statystyki cache .bc
 hl version                  # informacje o wersji
 hl -c "~> Hej!"             # kod inline
 ----
+
+=== `hl check`
+
+Przed uruchomieniem wykrywa: niezdefiniowane zmienne i funkcje, wywołanie funkcji przed
+definicją, złą liczbę argumentów, niezadeklarowane kanały oraz `break`, `continue` i `<-`
+w złym miejscu. Przy błędach kończy się kodem 2. `hl run` nie uruchamia tej analizy sam.
+Testy trybu ścisłego: `hl tests/strict_mode.hl`.
 
 == Bytecode — format .bc
 
@@ -340,7 +428,7 @@ Pliki `.bc` to zoptymalizowany bytecode Hacker Lang (binarny):
 [source]
 ----
 [magic: "HLBC"]  [wersja: u32]  [len nagłówka: u64]
-[nagłówek JSON: gen, źródło, timestamp]
+[nagłówek JSON: źródło, timestamp]
 [moduł bincode: instrukcje IR + pula stałych + tablica funkcji]
 ----
 
@@ -364,23 +452,17 @@ JIT kompiluje gorące ścieżki do natywnego kodu maszynowego (x86_64/aarch64) p
 * Próg: **50 wywołań** funkcji/pętli → kompilacja do kodu maszynowego
 * Kwalifikują się: czyste pętle arytmetyczne, funkcje bez wywołań systemowych
 * Reszta (I/O, komendy systemowe): zawsze przez interpreter bytecode
-* Wyłączenie JIT: `hl run --no-jit plik.hl` lub `HL_NO_JIT=1 hl run plik.hl`
+* Włączenie JIT: `hl run --jit plik.hl`
 
 == Kompilacja — pipeline
 
 [source,bash]
 ----
-hl run skrypt.hl        # Automatyczny: .hl → cache .bc → JIT execute
+hl run skrypt.hl        # interpreter
 hl compile skrypt.hl    # Jawna: .hl → skrypt.bc (w katalogu źródłowym)
 hl run skrypt.bc        # Uruchom .bc bezpośrednio
 ./skrypt.bc             # Lub przez shebang (ma bit wykonywalny)
 ----
-
-[TIP]
-====
-`hl run plik.hl` jest szybsze niż Ruby YJIT dla typowych skryptów systemowych
-dzięki lekkiemu bytecode i zero-overhead cache (deserializacja .bc).
-====
 
 == Struktura projektu (H# + bit.io)
 
@@ -409,9 +491,8 @@ source-code/
 ├── coreutils/    -- narzędzia `/>`
 ├── hlib/         -- core_hlib.h#
 ├── jit/          -- VM + Cranelift (jit_*)
-├── parser/       -- lexer, parser, AST, gen (parser_*)
+├── parser/       -- lexer, parser, AST (parser_*)
 ├── shell/        -- REPL
-├── syntax/       -- using <HackerOS V..>, take, not-default
 ├── playground/             -- ← playground/ (H# → WebAssembly, biblioteka `wasm`)
 ├── docs/                   -- hl-docs (TUI) — już w H#, bez zmian
 └── hlh.hl                  -- tłumacz/generator dokumentacji — bez zmian
@@ -423,13 +504,14 @@ main-libs/                  -- biblioteki standardowe .hl (bez zmian)
 
 * *Wykonanie procesów* — libc `system()` przez `extern static [c]` (zachowuje stdout/stderr i kod wyjścia);
   przechwytywanie przez plik tymczasowy.
-* *Format `.bc`* — `HLBC` v4: zamiast bincode zapis tekstowy linia-po-linii (shebang `#!/usr/bin/env -S /usr/bin/hl run`
+* *Format `.bc`* — `HLBC` v5: zamiast bincode zapis tekstowy linia-po-linii (shebang `#!/usr/bin/env -S /usr/bin/hl run`
   zachowany). Pliki `.bc` z wersji Rust nie są wczytywane — przekompiluj `hl compile`.
 * *Archiwa `.hlib` Hacker Lang* — artefakt `ast` zawiera źródło `.hl` (zamiast serde-JSON AST); cała obsługa formatu,
   weryfikacja i podpisy Ed25519 idą przez hlib API.
 * *JIT* — Cranelift z bit.io nie udostępnia operacji pamięciowych, więc natywnie kompilowane są czyste pętle numeryczne
   (trace ≥ 50 iteracji, `HL_JIT_TRACE_THRESHOLD`); reszta idzie przez interpreter bytecode. Stan JIT: `hl jit-info`.
-* *Goroutines* — `std` edycji 2026 nie ma wątków: `:*` wykonuje się synchronicznie w kopii środowiska.
+* *Goroutines* — `:*` to osobny proces (`fork`), kanały to katalogi z wiadomościami w `/tmp`.
+* *Zakres bytecode/JIT* — do VM trafiają tylko czyste pętle numeryczne; pozostałe skrypty wykonuje interpreter (także z `.bc`).
 * *Arena* — liczniki bump-pointer (statystyki z `HL_DEBUG=1`), bez surowego `alloc`.
 * *Edycja linii REPL* — `bash read -e` (readline + historia `~/.hl_history`) zamiast rustyline.
 * *Parsowanie CLI* — ręczne (bez clap): `hl run [--jit] plik [-- args]`, `hl -c 'kod'`, itd.
@@ -483,10 +565,8 @@ Wariant 3 — source-code/ (jak w Rust/H#):
 
 [source,hl]
 ----
-using <HackerOS V5.1>
-
 ;; Docelowy format wyjściowy
-% BIT_BUILD_TARGET = bc     # bc | elf | so
+% BIT_BUILD_TARGET = bc     ;; bc | elf | so
 
 ;; Główny plik wejściowy
 % BIT_BUILD_INPUT = main.hl
@@ -529,181 +609,6 @@ woli wpis dla języka bieżącego projektu.
 
 Typy pakietów: `git` (github/gitlab), `tar` (archiwum), `link` (binarka)
 
-== System Genów i wersje składni
-
-Plik `.hl` może na samej górze (przed pierwszym kodem) zadeklarować trzy rzeczy.
-Wszystkie są opcjonalne — bez nich plik działa w najnowszej składni (`V5.1` ≡ gen 2).
-
-[source,hl]
-----
-#!/usr/bin/env hl
-gen <1.1>                          ;; wersja narzędzia hl
-using <HackerOS V5.1>              ;; wersja składni
-take <HackerOS V4.1/goroutines>    ;; element składni pożyczony z innej wersji
-----
-
-=== `gen <wersja>` — wersja narzędzia `hl`
-
-[source,hl]
-----
-gen <1>
-gen <1.1>
-gen <wersja>
-----
-
-To *tylko znacznik wersji*, nie deklaracja składni — nie zmienia sposobu
-parsowania. Wersja może mieć 1–3 składniki (`1`, `1.1`, `1.1.2`). Jeśli skrypt
-deklaruje wersję nowszą niż uruchomiony `hl` (obecnie `gen 1.1`), dostajesz
-ostrzeżenie. Wartość trafia do zmiennej `@HL_TOOL_GEN`.
-
-=== `using <HackerOS Vwersja>` — wersja składni
-
-[source,hl]
-----
-using <HackerOS V5.1>     ;; najnowsza składnia (≡ gen 2, domyślna)
-using <HackerOS V4.7>     ;; składnia gen 1
-using <HackerOS V5.5>     ;; nowsza niż znana → ostrzeżenie, reguły V5.1
-----
-
-Dzięki temu składnia Hacker Langa jest związana z wersją HackerOS — kolejne
-wersje mogą ją zmieniać.
-
-|===
-|Zapis |Znaczenie
-
-|`using <HackerOS V5.1>`
-|najnowsza składnia, parser gen 2
-
-|`using <HackerOS V4.7>`
-|dotychczasowy gen 1, parser gen 1
-
-|`V4.x` (< V5.0)
-|rodzina gen 1; najstarsza obsługiwana to `V4.0`
-
-|`V5.x` (≥ V5.0, ≤ V5.1)
-|rodzina gen 2
-
-|wersja > `V5.1`
-|ostrzeżenie „nowsza niż znana", używane są reguły `V5.1`
-
-|wersja < `V4.0`
-|błąd
-|===
-
-Stara forma `using <gen N>` *nadal działa* bez zmian (`gen 1` ≡ `V4.7`,
-`gen 2` ≡ `V5.1`). W pliku może być tylko jedna deklaracja `using`.
-
-=== `take` — pożyczanie elementów składni
-
-[source,hl]
-----
-using <HackerOS V5.5>
-take <HackerOS V4.1/goroutines>     ;; goroutines w wersji ze starszej składni
-take <HackerOS V4.1/corountimes>    ;; to samo (alias)
-----
-
-`take <HackerOS Vwersja/funkcja>` dołącza element składni z innej wersji niż
-zadeklarowana w `using`. Sprawdzane jest, że:
-
-* wersja istnieje (`V4.0` … `V5.1`),
-* funkcja jest znana (lista: `hl version`; dostępne są też aliasy, np.
-  `corountimes`, `coroutines`, `async` → `goroutines`),
-* funkcja istniała już w podanej wersji (`take <HackerOS V4.1/arena>` to błąd —
-  arena jest od `V5.0`).
-
-Gen parsera dla pliku to największy gen spośród `using` i wszystkich `take`:
-`using <HackerOS V4.7>` + `take <HackerOS V5.1/arena>` daje parser gen 2
-(`hl check` zgłasza to jako podpowiedź). Lista wszystkich wybranych elementów
-trafia do zmiennej `@HL_TAKE`.
-
-Wymuszanie działa per element: gdy `take` podnosi parser z gen 1 do gen 2
-(`using <HackerOS V4.7>` + `take <HackerOS V5.1/arena>`), plik może użyć *tylko*
-pożyczonych elementów gen 2 — również w ciałach funkcji i pętli. Użycie
-niepożyczonego elementu (np. `|>` bez `take <HackerOS V5.0/pipe-var>`) kończy się
-błędem z podpowiedzią, jakiego `take` brakuje. Pliki, w których gen nie został
-podniesiony, działają po staremu.
-
-[NOTE]
-====
-Wyjątek: `multiline-string` nie ma własnego węzła w AST, więc jego użycie
-nie jest wykrywane (samo `take` jest akceptowane). Gdy kolejna wersja składni
-zmieni *znaczenie* elementu (a nie tylko jego dostępność), parsowanie według
-reguł starej wersji będzie wymagało dalszych zmian w `parser`.
-====
-
-=== `using <not-default/nazwa>` — profile składni
-
-[source,hl]
-----
-using <not-default/moja-skladnia>
-----
-
-Miejsce na specjalne składnie od zespołu lub społeczności. *Wbudowanych
-profili nie ma* — profil to plik `nazwa.syntax` w jednym z katalogów:
-
-. katalogi z `HL_SYNTAX_PATH` (rozdzielone `:`),
-. `~/.hackeros/hacker-lang/syntax/not-default/`,
-. `/usr/lib/HackerOS/Hacker-Lang/syntax/not-default/`.
-
-[source]
-----
-base        = V5.1          ;; wymagane — na jakiej składni oparty jest profil
-provides    = foo, bar      ;; opcjonalne — co profil wnosi
-description = Krótki opis   ;; opcjonalne
-----
-
-`base` wskazuje, którym genem parsera uruchomiony jest skrypt. Nazwa profilu
-może zawierać tylko litery, cyfry, `-`, `_`, `.` (bez `/` i `..`).
-
-=== Zmienne ustawiane przez `hl`
-
-|===
-|Zmienna |Przykład |Znaczenie
-
-|`@HL_SYNTAX`
-|`HackerOS V5.1`
-|składnia, według której działa plik
-
-|`@HL_SYNTAX_GEN`
-|`2`
-|gen parsera (z uwzględnieniem `take`)
-
-|`@HL_TOOL_GEN`
-|`1.1`
-|z `gen <..>` (tylko gdy zadeklarowane)
-
-|`@HL_TAKE`
-|`V4.1/goroutines`
-|lista `take` (tylko gdy są)
-|===
-
-=== Stan genów
-
-[cols="1,1,3"]
-|===
-|Gen |Status |Opis
-
-|gen 1 (`V4.7`)
-|aktywny
-|Podstawowa składnia, `&`, `*>`, `_N`, `<<`, `:*`, `:**`, `*--`
-
-|gen 2 (`V5.1`, _domyślny_)
-|aktywny
-|Typowane zmienne (`%: typ`), `$()`, `\|>`, `@ in`, `?~`, `? switch`, `\|\|`
-
-|gen 3
-|zarezerwowany
-|Domknięcia (planowane)
-|===
-
-Stary sposób deklaracji (nadal obsługiwany):
-
-[source,hl]
-----
-#!/usr/bin/env hl
-using <gen 2>
-----
-
 == Przykłady
 
 === Hello World
@@ -711,8 +616,6 @@ using <gen 2>
 [source,hl]
 ----
 #!/usr/bin/env hl
-using <HackerOS V5.1>
-
 % name: str = HackerOS
 ~> Witaj, @name!
 ----
@@ -722,8 +625,6 @@ using <HackerOS V5.1>
 [source,hl]
 ----
 #!/usr/bin/env hl
-using <gen 2>
-
 # <main/sys>
 # <main/colors>
 
@@ -741,8 +642,6 @@ $( @cores * 2 ) -> @threads
 
 [source,hl]
 ----
-using <gen 2>
-
 % tools = "curl git nmap python3"
 @ tool in @tools
     ::which @tool
@@ -759,8 +658,6 @@ done
 
 [source,hl]
 ----
-using <gen 2>
-
 % i: int = 0
 
 ?~ @i < 5
@@ -773,8 +670,6 @@ done
 
 [source,hl]
 ----
-using <gen 2>
-
 > uname -s |> @os
 
 ? switch @os
@@ -791,8 +686,6 @@ done
 
 [source,hl]
 ----
-using <gen 2>
-
 :** wyniki
 
 :* scanner def
@@ -806,15 +699,13 @@ done
 done
 
 *-- wyniki
+*-- wyniki
 ----
 
 === HackerOS API
 
 [source,hl]
 ----
-using <gen 2>
-
-|| hacker update
 || hacker update
 ----
 
@@ -832,8 +723,6 @@ Plik konfiguracyjny `~/.hlrc`:
 
 [source,hl]
 ----
-using <gen 2>
-
 => EDITOR = nvim
 => PATH [
 | /usr/local/bin
