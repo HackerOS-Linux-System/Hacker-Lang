@@ -1,9 +1,5 @@
-;;; main/proc.hl — Informacje o procesach
-;;; /usr/lib/HackerOS/Hacker-Lang/main-libs/proc.hl
-using <gen 2>
-
-> echo $$ |> @PROC_SELF_PID
-> echo $PPID |> @PROC_PPID
+> printf '%s\n' $$ |> @PROC_SELF_PID
+> printf '%s\n' $PPID |> @PROC_PPID
 
 : proc_list def
     > ps aux
