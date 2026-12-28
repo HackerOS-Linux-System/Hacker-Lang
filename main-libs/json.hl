@@ -1,7 +1,3 @@
-;;; main/json.hl — Parser JSON
-;;; /usr/lib/HackerOS/Hacker-Lang/main-libs/json.hl
-using <gen 2>
-
 // jq
 
 % JSON_LOADED = true
@@ -18,7 +14,7 @@ done
 
 : json_set def
     ;; % _json_file && % _json_key = .klucz && % _json_val = wartosc
-    >> bash -c "jq '@_json_key = \"@_json_val\"' @_json_file > /tmp/_json_tmp.$$ && mv /tmp/_json_tmp.$$ @_json_file"
+    >> t=$(mktemp) && jq --arg v @_json_val "@_json_key = \$v" @_json_file > "$t" && mv "$t" @_json_file
 done
 
 : json_array def
