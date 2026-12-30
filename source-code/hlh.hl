@@ -4,9 +4,9 @@
 // awk
 // sed
 
-;; ═══════════════════════════════════════════════════════════════════════════════
-;; HELP
-;; ═══════════════════════════════════════════════════════════════════════════════
+\\ ═══════════════════════════════════════════════════════════════════════════════
+\\ HELP
+\\ ═══════════════════════════════════════════════════════════════════════════════
 : hlh_help def
     ::bold hlh — Hacker Lang Helper
     ::nl
@@ -24,12 +24,12 @@
     ~>   hlh translate tests/performance.hl
 done
 
-;; ═══════════════════════════════════════════════════════════════════════════════
-;; DOC — wyciąga /// komentarze, importy << <* i % stałe → Markdown
-;; ═══════════════════════════════════════════════════════════════════════════════
+\\ ═══════════════════════════════════════════════════════════════════════════════
+\\ DOC — wyciąga /// komentarze, importy << <* i % stałe → Markdown
+\\ ═══════════════════════════════════════════════════════════════════════════════
 : hlh_doc def
     > test -f "@_hlh_file"
-    ;; sprawdz
+    \\ sprawdz
     ? err
         ::red Plik nie istnieje: @_hlh_file
         > exit 1
@@ -74,7 +74,7 @@ done
     " |> @_hlh_doc_out
 
     > test "@_hlh_out_path" = "NONE"
-    ;; sprawdz
+    \\ sprawdz
     ? ok
         ~> @_hlh_doc_out
     done
@@ -83,13 +83,13 @@ done
     done
 done
 
-;; ═══════════════════════════════════════════════════════════════════════════════
-;; TRANSLATE — dla każdej linii kodu doklej po prawej "polskie" objaśnienie
-;; konstrukcji Hacker Lang (heurystyka wzorców, nie pełny parser AST)
-;; ═══════════════════════════════════════════════════════════════════════════════
+\\ ═══════════════════════════════════════════════════════════════════════════════
+\\ TRANSLATE — dla każdej linii kodu doklej po prawej "polskie" objaśnienie
+\\ konstrukcji Hacker Lang (heurystyka wzorców, nie pełny parser AST)
+\\ ═══════════════════════════════════════════════════════════════════════════════
 : hlh_translate def
     > test -f "@_hlh_file"
-    ;; sprawdz
+    \\ sprawdz
     ? err
         ::red Plik nie istnieje: @_hlh_file
         > exit 1
@@ -142,7 +142,7 @@ done
     " |> @_hlh_tr_out
 
     > test "@_hlh_out_path" = "NONE"
-    ;; sprawdz
+    \\ sprawdz
     ? ok
         ~> @_hlh_tr_out
     done
@@ -151,16 +151,16 @@ done
     done
 done
 
-;; ═══════════════════════════════════════════════════════════════════════════════
-;; MAIN
-;; ═══════════════════════════════════════════════════════════════════════════════
+\\ ═══════════════════════════════════════════════════════════════════════════════
+\\ MAIN
+\\ ═══════════════════════════════════════════════════════════════════════════════
 % _hlh_cmd  = @arg0
 % _hlh_file = @arg1
 % _hlh_out_path = NONE
 
-;; Wykryj `-o <sciezka>` (zawsze na pozycji arg2/arg3: `hlh doc plik.hl -o out.md`)
+\\ Wykryj `-o <sciezka>` (zawsze na pozycji arg2/arg3: `hlh doc plik.hl -o out.md`)
 > test "@arg2" = "-o"
-;; sprawdz
+\\ sprawdz
 ? ok
     % _hlh_out_path = @arg3
 done
@@ -168,7 +168,7 @@ done
 done
 
 > test "@argc" = "0"
-;; sprawdz
+\\ sprawdz
 ? ok
     -- hlh_help
     > exit 0
@@ -179,7 +179,7 @@ done
 ? switch @_hlh_cmd
 | doc
     > test "@argc" = "1"
-    ;; sprawdz
+    \\ sprawdz
     ? ok
         ::red Podaj plik: hlh doc <plik.hl>
         > exit 1
@@ -190,7 +190,7 @@ done
     > exit 0
 | translate
     > test "@argc" = "1"
-    ;; sprawdz
+    \\ sprawdz
     ? ok
         ::red Podaj plik: hlh translate <plik.hl>
         > exit 1
