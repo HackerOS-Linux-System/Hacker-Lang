@@ -1,0 +1,215 @@
+using "2026"
+;; core_ffi — biblioteki H# i HackerScript w Hacker Lang przez HLIB API.
+;; Dla eksportów z manifestu powstaje mały mostek C (zlinkowany z `.a` / `.so`
+;; z archiwum), a każda funkcja jest wołana z HL jak zwykła: `-- nazwa a b |> @w`.
+;; Każde wywołanie to osobny proces: uchwyty (`opaque`) i stan biblioteki nie
+;; przetrwają wywołania, więc takie eksporty są pomijane.
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+use "std -> env" from "osenv"
+use "bit -> hlib" from "hlib"
+mod core_env
+mod core_sys
+mod hlib_main
+
+fn c_type(t: string) -> string is
+    if t == "i8" is return "int8_t" end
+    if t == "i16" is return "int16_t" end
+    if t == "i32" is return "int32_t" end
+    if t == "i64" is return "int64_t" end
+    if t == "u8" is return "uint8_t" end
+    if t == "u16" is return "uint16_t" end
+    if t == "u32" is return "uint32_t" end
+    if t == "u64" is return "uint64_t" end
+    if t == "f32" is return "float" end
+    if t == "f64" is return "double" end
+    if t == "bool" is return "_Bool" end
+    if t == "cstr" is return "const char *" end
+    if t == "void" || t == "" is return "void" end
+    return ""
+end
+
+fn c_arg(t: string, i: int) -> string is
+    let a: string = "argv[" + to_string(i + 3) + "]"
+    if t == "cstr" is return a end
+    if t == "bool" is return "p_b(" + a + ")" end
+    if t == "f32" || t == "f64" is return "p_f(" + a + ")" end
+    if t.starts_with("u") is return "p_u(" + a + ")" end
+    return "p_i(" + a + ")"
+end
+
+fn c_print(t: string) -> string is
+    if t == "void" || t == "" is return "" end
+    if t == "cstr" is return "fputs(r ? r : \"\", o);" end
+    if t == "bool" is return "fputs(r ? \"true\" : \"false\", o);" end
+    if t == "f32" || t == "f64" is return "fprintf(o, \"%.15g\", (double)r);" end
+    if t.starts_with("u") is return "fprintf(o, \"%llu\", (unsigned long long)r);" end
+    return "fprintf(o, \"%lld\", (long long)r);"
+end
+
+let PRELUDE: string = "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <stdint.h>\n#include <errno.h>\nstatic void bad(const char *s, const char *t) { fprintf(stderr, \"[hl ffi] `%s` nie jest wartoscia typu %s\\n\", s, t); exit(3); }\nstatic long long p_i(const char *s) { char *e; errno = 0; long long v = strtoll(s, &e, 10); if (!*s || *e || errno) bad(s, \"int\"); return v; }\nstatic unsigned long long p_u(const char *s) { char *e; errno = 0; unsigned long long v = strtoull(s, &e, 10); if (!*s || *e || errno || *s == '-') bad(s, \"uint\"); return v; }\nstatic double p_f(const char *s) { char *e; double v = strtod(s, &e); if (!*s || *e) bad(s, \"float\"); return v; }\nstatic _Bool p_b(const char *s) { if (!strcmp(s, \"true\")) return 1; if (!strcmp(s, \"false\")) return 0; bad(s, \"bool\"); return 0; }\n"
+
+fn is_ident(s: string) -> bool is
+    if s == "" is return false end
+    let mut i: int = 0
+    while i < s.len() is
+        let c: int = byte_at(s, i)
+        let alpha: bool = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95
+        if !(alpha || i > 0 && c >= 48 && c <= 57) is return false end
+        i += 1
+    end
+    return true
+end
+
+struct Native is
+    pub path: string
+    pub target: string
+    pub libs: [string]
+end
+
+;; najpierw glibc, potem musl (ten drugi wymaga `musl-gcc`)
+fn pick_native(arts: [string], targets: [string], kinds: [string], libs: [[string]], arch: string) -> [int] is
+    ;; `arch` to pełny triple hosta albo sama architektura
+    let cpu: string = str::split(arch, "-")[0]
+    for triple in [cpu + "-unknown-linux-gnu", cpu + "-unknown-linux-musl"] is
+        let mut kinds_ok: [string] = ["shared_object", "static_lib"]
+        ;; musl: `.so` przez dynamiczny loader musl (domyślny cel `h# lib build`), potem `.a`
+        for kind in kinds_ok is
+            let mut i: int = 0
+            while i < arts.len() is
+                if targets[i] == triple && kinds[i] == kind is return [i] end
+                i += 1
+            end
+        end
+    end
+    return []
+end
+
+;; "" = sukces
+pub fn bind(name: string, path: string, cache: string, arch: string, env: core_env::Env) -> string is
+    let parsed = hlib::parse_manifest_text(hlib_main::manifest_text(path))
+    match parsed is
+        option::Result::Err(e) => return ".hlib '" + name + "': manifest: " + hlib::error_text(e)
+        option::Result::Ok(m) => is
+            let arts: [string] = []
+            let targets: [string] = []
+            let kinds: [string] = []
+            let libs: [[string]] = []
+            for a in m.artifacts is
+                arts.push(a.path)
+                targets.push(a.target)
+                kinds.push(a.kind)
+                libs.push(a.link_libs)
+            end
+            let pick: [int] = pick_native(arts, targets, kinds, libs, arch)
+            if pick.len() == 0 is return ".hlib '" + name + "' nie ma użytecznego artefaktu `ast` ani natywnej biblioteki dla " + arch + " (dla musl potrzebny jest musl-gcc)." end
+            let idx: int = pick[0]
+            core_sys::mkdir_p(cache)
+            let lib: string = cache + "/" + core_sys::basename(arts[idx])
+            if !fs::exists(lib) is
+                let err: string = hlib_main::extract_entry(path, arts[idx], lib)
+                if err != "" is return ".hlib '" + name + "': nie można wypakować " + arts[idx] + ": " + err end
+            end
+            let mut decls: string = ""
+            let mut body: string = ""
+            let names: [string] = []
+            let sigs: [string] = []
+            let shim: string = cache + "/shim"
+            for x in m.exports is
+                if x.kind != "function" || x.generic || !is_ident(x.name) is continue end
+                let mut sym: string = x.api
+                if sym == "" is sym = x.name end
+                let ret: string = c_type(x.returns)
+                if ret == "" || !is_ident(sym) is continue end
+                let types: [string] = []
+                let args: [string] = []
+                let mut ok: bool = true
+                let mut i: int = 0
+                for p in x.params is
+                    if c_type(p) == "" || c_type(p) == "void" is ok = false end
+                    types.push(c_type(p))
+                    args.push(c_arg(p, i))
+                    i += 1
+                end
+                if !ok is continue end
+                let mut proto: string = str::join(types, ", ")
+                if types.len() == 0 is proto = "void" end
+                decls = decls + "extern " + ret + " " + sym + "(" + proto + ");\n"
+                let call: string = sym + "(" + str::join(args, ", ") + ")"
+                let mut stmt: string = ret + " r = " + call + "; FILE *o = fopen(argv[2], \"w\"); if (!o) return 4; " + c_print(x.returns) + " fclose(o);"
+                if ret == "void" is stmt = call + ";" end
+                body = body + "  if (!strcmp(argv[1], \"" + x.name + "\") && argc == " + to_string(x.params.len() + 3) + ") { " + stmt + " fflush(stdout); return 0; }\n"
+                names.push(x.name)
+                sigs.push(to_string(x.params.len()))
+            end
+            if names.len() == 0 is return ".hlib '" + name + "' nie eksportuje żadnej funkcji o typach dostępnych w Hacker Lang (int, float, bool, str)" end
+            if !fs::exists(shim) is
+                let csrc: string = cache + "/shim.c"
+                fs::write(csrc, PRELUDE + decls + "int main(int argc, char **argv) {\n  if (argc < 3) return 2;\n" + body + "  return 2;\n}\n")
+                let mut cc: string = "cc"
+                ;; `h# lib build` bez musl-g++ daje „musl-owy” `.so` faktycznie zlinkowany z glibc
+                let glibc_so: bool = kinds[idx] == "shared_object" && core_sys::run_capture("grep -aq 'libc[.]so[.]6' " + core_sys::sq(lib)).code == 0
+                if targets[idx].ends_with("musl") && !glibc_so is
+                    if core_sys::which("musl-gcc") == "" is return "biblioteka '" + name + "' jest dla musl — potrzebny `musl-gcc` (`// musl-gcc [musl-tools]`)" end
+                    cc = "musl-gcc"
+                    if kinds[idx] != "shared_object" is cc = "musl-gcc -static" end
+                end
+                if core_sys::which("cc") == "" && cc == "cc" is return "biblioteka '" + name + "' wymaga kompilatora C (`// gcc`) do zbudowania mostka" end
+                let mut cmd: string = cc + " -O1 " + core_sys::sq(csrc) + " " + core_sys::sq(lib) + " -o " + core_sys::sq(shim + ".tmp")
+                ;; runtime H# zostawia w `.so` symbole opcjonalnych bibliotek (np. sqlite3) —
+                ;; wiązanie leniwe: brak boli dopiero przy wywołaniu takiej funkcji
+                if kinds[idx] == "shared_object" is cmd = cmd + " " + core_sys::sq("-Wl,-rpath," + cache) + " -Wl,--allow-shlib-undefined -Wl,-z,lazy" end
+                for l in libs[idx] is
+                    if is_ident(str::replace_all(l, "+", "x")) && !(targets[idx].ends_with("musl") && l == "stdc++") is cmd = cmd + " " + core_sys::sq("-l" + l) end
+                end
+                let r: core_sys::Run = core_sys::run_capture(cmd + " 2>&1 && mv " + core_sys::sq(shim + ".tmp") + " " + core_sys::sq(shim))
+                if r.code != 0 is
+                    ;; pełny log linkera bywa ogromny — pokaż początek
+                    let lines: [string] = str::split(r.out, "\n")
+                    let mut short: string = ""
+                    let mut n: int = 0
+                    while n < lines.len() && n < 6 is
+                        short = short + lines[n] + "\n"
+                        n += 1
+                    end
+                    return ".hlib '" + name + "': budowa mostka nieudana (biblioteka dla musl? zbuduj ją z `--target " + str::split(arch, "-")[0] + "-unknown-linux-gnu`):\n" + short
+                end
+            end
+            let mut i: int = 0
+            while i < names.len() is
+                core_env::set_var(env, "__ffi_" + names[i], core_env::Value::VStr(sigs[i] + "\n" + shim))
+                i += 1
+            end
+            return ""
+        end
+    end
+    return ".hlib '" + name + "': nieznany błąd"
+end
+
+struct FfiRes is
+    pub code: int
+    pub fatal: string
+    pub out: string
+end
+
+pub fn has(env: core_env::Env, name: string) -> bool is
+    return core_env::has_var(env, "__ffi_" + name)
+end
+
+pub fn call(env: core_env::Env, name: string, values: [string]) -> FfiRes is
+    let info: [string] = str::split(core_env::value_to_string(core_env::get_var(env, "__ffi_" + name)), "\n")
+    if info[0] != to_string(values.len()) is
+        return FfiRes { code: 1, fatal: "funkcja '" + name + "' przyjmuje " + info[0] + " argument(ów), podano " + to_string(values.len()), out: "" }
+    end
+    let tmp: string = fs::temp_file("hl_ffi_")
+    let mut cmd: string = core_sys::sq(info[1]) + " " + core_sys::sq(name) + " " + core_sys::sq(tmp)
+    for v in values is cmd = cmd + " " + core_sys::sq(v) end
+    let rc: int = core_sys::system(cmd)
+    let mut out: string = ""
+    if fs::exists(tmp) is
+        out = fs::read(tmp)
+        fs::remove(tmp)
+    end
+    if rc != 0 is return FfiRes { code: rc, fatal: "wywołanie biblioteczne '" + name + "' zakończyło się kodem " + to_string(rc), out: "" } end
+    return FfiRes { code: 0, fatal: "", out: out }
+end
