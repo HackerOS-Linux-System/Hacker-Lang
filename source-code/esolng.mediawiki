@@ -186,17 +186,17 @@ done
 
 ==== Arena functions ====
 
-A second, distinct function form exists purely for performance-sensitive code:
+A function with a memory size is an arena function. It takes parameters and returns values like any other function and is called with <code>--</code>:
 
 <syntaxhighlight lang="text">
-:: name <4k> def      # <size> is optional (default 4096 bytes); accepts "4k"/"1m" suffixes
+: name <4k> a b def
     ...
 done
 
-:: name arg1 arg2     # call
+-- name 1 2
 </syntaxhighlight>
 
-Before entering the function body the runtime bump-allocates one contiguous memory block of the requested size (an [[arena allocator]]); every local allocation inside the function draws from that arena instead of issuing individual heap allocations, and the whole arena is freed in a single deallocation on return. This is documented as being aimed at string processing, parsing and tight arithmetic loops that would otherwise generate heap-allocation/GC pressure. Because the <code>::</code> sigil is shared with "quick functions" (below), the lexer/parser disambiguate by checking whether <code>name</code> was previously declared as an arena function; if not, <code>:: name args</code> falls back to being interpreted as a call to one of the built-in quick functions.
+Its body runs in a copy of the environment; variables other than the parameters are exported back on return. The <code>::</code> sigil is reserved for built-in quick functions.
 
 === Quick functions ===
 
@@ -265,14 +265,19 @@ done
 // ninja [ninja-build]  # required binary "ninja", installed via apt package "ninja-build"
 </syntaxhighlight>
 
-<code>//</code> is '''not''' a comment despite superficially resembling C++'s <code>//</code> — the parser reads a single dependency declaration from it and, if <code>hl</code> is invoked with <code>--install-deps</code>, will attempt to install missing binaries via <code>apt</code>. (The project's own README still lists <code>// ...</code> as "block comment" syntax; the lexer source code disagrees and its comments explain that the block-comment behaviour was removed as a bug fix — an inconsistency worth being aware of if porting or referencing the README verbatim.)
+<code>//</code> is not a comment: it declares a single dependency, and <code>hl --install-deps</code> installs missing binaries via <code>apt</code>.
 
-Actual comments use two other sigils:
+Comments use backslashes:
 
 <syntaxhighlight lang="text">
-;; a line comment
-/// a documentation comment (surfaced by `hl search`)
+\\ a line comment
+\\\ a documentation comment (surfaced by `hl search`)
+\\
+a block comment, opened and closed by a line containing only \\
+\\
 </syntaxhighlight>
+
+<code>;;</code>, <code>///</code>, <code>// … \\</code> and a lone <code>_</code> are syntax errors.
 
 === HackerOS API calls ===
 
