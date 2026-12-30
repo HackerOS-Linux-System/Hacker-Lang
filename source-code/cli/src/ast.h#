@@ -99,8 +99,7 @@ fn node_json(n: parser_ast::Node) -> string is
         parser_ast::Node::Defer(body) => return "{\"Defer\":" + nodes_to_json(body) + "}"
         parser_ast::Node::ListAppend(name, _) => return "{\"ListAppend\":" + q(name) + "}"
         parser_ast::Node::SourceLine(n) => return "{\"Line\":" + to_string(n) + "}"
-        parser_ast::Node::ArenaFuncDef(name, size, b) => return "{\"ArenaFuncDef\":{\"name\":" + q(name) + ",\"size\":" + q(parser_ast::arena_display(size)) + ",\"body\":" + list_json(b) + "}" + "}"
-        parser_ast::Node::ArenaFuncCall(name, a) => return "{\"ArenaFuncCall\":{\"name\":" + q(name) + ",\"args\":" + parts_json(a) + "}" + "}"
+        parser_ast::Node::ArenaFuncDef(name, size, params, b) => return "{\"ArenaFuncDef\":{\"name\":" + q(name) + ",\"size\":" + q(parser_ast::arena_display(size)) + ",\"params\":" + q(str::join(params, " ")) + ",\"body\":" + list_json(b) + "}" + "}"
         parser_ast::Node::Conditional(c, b) => is
             let mut k: string = "Ok"
             match c is
