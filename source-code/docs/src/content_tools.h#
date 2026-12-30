@@ -29,8 +29,8 @@ p|
 p|
 2|bit io — otwórz stronę bit-io
 C|bit io
-c|;; próbuje po kolei: xdg-open, gio open, open, wslview
-c|;; otwiera https://bit-io.github.io/website/
+c|\\\\ próbuje po kolei: xdg-open, gio open, open, wslview
+c|\\\\ otwiera https://bit-io.github.io/website/
 p|
 p|
 2|Użycie w .hl
@@ -70,10 +70,10 @@ p|  lub przeglądaniu cudzego kodu.
 p|
 p|
 2|Komendy
-C|hlh doc       <plik.hl>              ;; dokumentacja Markdown
-c|hlh doc       <plik.hl> -o out.md    ;; zapisz do pliku
-c|hlh translate <plik.hl>              ;; objaśnij każdą linię
-c|hlh translate <plik.hl> -o out.txt   ;; zapisz do pliku
+C|hlh doc       <plik.hl>              \\\\ dokumentacja Markdown
+c|hlh doc       <plik.hl> -o out.md    \\\\ zapisz do pliku
+c|hlh translate <plik.hl>              \\\\ objaśnij każdą linię
+c|hlh translate <plik.hl> -o out.txt   \\\\ zapisz do pliku
 c|hlh help
 p|
 p|
@@ -100,7 +100,7 @@ p|
 p|
 2|Opcja 2 — prawdziwe katalogi testowe
 C|sudo ./scripts/setup-hackeros-env.sh
-c|;; tworzy katalogi + wpis w /etc/os-release
+c|\\\\ tworzy katalogi + wpis w /etc/os-release
 p|
 p|
 2|Uwaga
