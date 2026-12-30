@@ -9,7 +9,6 @@ mod parser_meta
 struct Ps is
     pub toks: [parser_lexer::Token]
     pub pos: int
-    pub arenas: [string]
     pub err: string
     pub err_pos: int
 end
@@ -322,7 +321,6 @@ fn parse_node(p: Ps) -> NodeRes is
     if k == parser_lexer::TokKind::TQuickCall is
         p.pos += 1
         let args: [parser_ast::StringPart] = parser_ast::parse_string_parts(t.b)
-        if p.arenas.contains(t.a) is return some(parser_ast::Node::ArenaFuncCall(t.a, args)) end
         return some(parser_ast::Node::QuickCall(t.a, args))
     end
     if k == parser_lexer::TokKind::TQuickPipeToVar is
@@ -331,9 +329,8 @@ fn parse_node(p: Ps) -> NodeRes is
     end
     if k == parser_lexer::TokKind::TArenaFuncDef is
         p.pos += 1
-        p.arenas.push(t.a)
         let size: parser_ast::ArenaSize = parser_ast::arena_parse(t.b)
-        return some(parser_ast::Node::ArenaFuncDef(t.a, size, parse_block(p)))
+        return some(parser_ast::Node::ArenaFuncDef(t.a, size, str::split_whitespace(t.c), parse_block(p)))
     end
     if k == parser_lexer::TokKind::TRepeatN is
         p.pos += 1
@@ -490,7 +487,7 @@ fn parse_node(p: Ps) -> NodeRes is
 end
 
 pub fn parse_tokens(toks: [parser_lexer::Token]) -> ParseOut is
-    let p: Ps = Ps { toks: toks, pos: 0, arenas: [], err: "", err_pos: 0 }
+    let p: Ps = Ps { toks: toks, pos: 0, err: "", err_pos: 0 }
     let mut nodes: [parser_ast::Node] = []
     while p.err == "" is
         skip_newlines(p)
