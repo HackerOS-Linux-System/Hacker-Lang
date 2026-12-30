@@ -173,15 +173,15 @@ fn script_description(path: string) -> string is
         n += 1
         if n > 8 is break end
         let t: string = str::trim(line)
-        if t.starts_with("///") is
+        if t.starts_with("\\\\\\") is
             let d: string = str::trim(str::slice(t, 3, t.len()))
             if d != "" is return d end
         end
-        if t.starts_with(";;") is
+        if t.starts_with("\\\\") is
             let d: string = str::trim(str::slice(t, 2, t.len()))
             if d != "" && !d.starts_with("=") is return d end
         end
-        if t != "" && !t.starts_with("#") && !t.starts_with(";") is break end
+        if t != "" && !t.starts_with("#") && !t.starts_with("\\\\") is break end
     end
     return ""
 end
