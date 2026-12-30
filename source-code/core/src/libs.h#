@@ -5,12 +5,14 @@ use "std -> strings" from "str"
 use "std -> fs" from "fs"
 use "std -> env" from "osenv"
 use "std -> sys" from "sys"
+use "bit -> hlib" from "hlib"
 mod parser_ast
 mod parser_parser
 mod core_env
 mod core_sys
 mod core_exec
 mod hlib_main
+mod core_ffi
 mod core_hk
 mod core_config
 
@@ -252,9 +254,16 @@ fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string
         return ".hlib '" + name + "' nie jest podpisany zaufanym kluczem (HL_HLIB_REQUIRE_SIGNED=1)"
     end
     let pre: string = prefix_of(name)
-    ;; artefakt `ast` (dla Hacker Lang: źródło .hl) — pierwszy pasujący wpis ast/*
+    ;; artefakt `ast` jest czytany tylko dla bibliotek Hacker Lang (spec §4) —
+    ;; `ast` H# i HackerScript to inne formaty
+    let mut own: bool = false
+    let parsed = hlib::parse_manifest_text(hlib_main::manifest_text(path))
+    match parsed is
+        option::Result::Ok(m) => own = m.language == "hackerlang"
+        option::Result::Err(_) => own = false
+    end
     for e in l.paths is
-        if e.starts_with("ast/") is
+        if own && e.starts_with("ast/") is
             let src: string = hlib_main::entry_text(path, e)
             if src != "" is
                 let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(src)
@@ -268,22 +277,14 @@ fn load_hlib_from_path(name: string, path: string, env: core_env::Env) -> string
             end
         end
     end
-    ;; biblioteka współdzielona dla hosta
-    let triple: string = host_arch()
-    for e in l.paths is
-        if e.contains("/" + triple + "/") && e.ends_with(".so") is
-            let cache: string = hl_cache_dir() + "/hlib/" + name + "-" + str::slice(hlib_main::sha256_of_file(path), 0, 16)
-            core_sys::mkdir_p(cache)
-            let err: string = hlib_main::extract_entry(path, e, cache)
-            if err != "" is return ".hlib '" + name + "': nie mozna wypakowac .so: " + err end
-            let out: string = cache + "/" + core_sys::basename(e)
-            core_env::set_var(env, "HLIB_" + pre + "_LOADED", core_env::Value::VBool(true))
-            setv(env, "HLIB_" + pre + "_PATH", out)
-            core_sys::eprint("\x1b[33m[hl hlib]\x1b[0m Zaladowano hlib/" + name + " (.so: " + out + ")")
-            return ""
-        end
-    end
-    return ".hlib '" + name + "' nie ma uzywalnego artefaktu `ast` ani .so dla " + triple + "."
+    ;; biblioteka H# / HackerScript: mostek C do eksportów z manifestu
+    let cache: string = hl_cache_dir() + "/hlib/" + name + "-" + str::slice(hlib_main::sha256_of_file(path), 0, 16)
+    let err: string = core_ffi::bind(name, path, cache, host_arch(), env)
+    if err != "" is return err end
+    core_env::set_var(env, "HLIB_" + pre + "_LOADED", core_env::Value::VBool(true))
+    setv(env, "HLIB_" + pre + "_PATH", path)
+    core_sys::eprint("\x1b[33m[hl hlib]\x1b[0m Zaladowano hlib/" + name)
+    return ""
 end
 
 fn load_auto_lib(name: string, version: string, env: core_env::Env) -> string is
