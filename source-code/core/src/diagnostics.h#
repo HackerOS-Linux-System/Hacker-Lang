@@ -142,8 +142,10 @@ fn declared_tools(source: string) -> [string] is
     let mut out: [string] = []
     for l in str::split(source, "\n") is
         let t: string = str::trim(l)
-        if t.starts_with("//") && !t.starts_with("///") && !t.ends_with("\\\\") is
-            let raw: string = str::trim(str::slice(t, 2, t.len()))
+        if t.starts_with("//") && !t.starts_with("///") is
+            let mut raw: string = str::trim(str::slice(t, 2, t.len()))
+            let com: int = raw.index_of(" \\\\")
+            if com >= 0 is raw = str::trim(str::slice(raw, 0, com)) end
             if raw == "" is continue end
             let mut bin: string = raw
             let b1: int = raw.index_of(" [")
@@ -178,8 +180,14 @@ pub fn lint_source(source: string) -> [Diag] is
     let diags: [Diag] = []
     let declared: [string] = declared_tools(source)
     let mut idx: int = 0
+    let mut in_block: bool = false
     for raw_line in str::split(source, "\n") is
         idx += 1
+        if str::trim(raw_line) == "\\\\" is
+            in_block = !in_block
+            continue
+        end
+        if in_block is continue end
         let line_no: int = idx
         let trimmed: string = str::trim(raw_line)
         let rest0: string = strip_cmd_prefix(trimmed, ">")
