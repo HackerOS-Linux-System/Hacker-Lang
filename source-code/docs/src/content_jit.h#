@@ -52,18 +52,18 @@ p|
 p|
 p|
 2|Zmienne środowiskowe
-C|HL_NO_JIT=1                     ;; wyłącz JIT całkowicie (czysty interpreter)
-c|HL_JIT_TRACE_THRESHOLD=<n>       ;; próg wywołań dla tras pętli (domyślnie 50)
-c|HL_JIT_FUNC_THRESHOLD=<n>        ;; próg wywołań dla całych funkcji (domyślnie 50)
-c|HL_JIT_STATS=1                    ;; wypisz statystyki JIT na stderr po wykonaniu
+C|HL_NO_JIT=1                     \\\\ wyłącz JIT całkowicie (czysty interpreter)
+c|HL_JIT_TRACE_THRESHOLD=<n>       \\\\ próg wywołań dla tras pętli (domyślnie 50)
+c|HL_JIT_FUNC_THRESHOLD=<n>        \\\\ próg wywołań dla całych funkcji (domyślnie 50)
+c|HL_JIT_STATS=1                    \\\\ wypisz statystyki JIT na stderr po wykonaniu
 p|
 p|
 2|Przykład
 p|  ⟦o⟧hl run skrypt.hl⟦/⟧
 C|HL_JIT_STATS=1 hl run benchmark.hl
-c|;; [hl jit stats] trasy pętli: 3 | funkcje: 2 | ...
+c|\\\\ [hl jit stats] trasy pętli: 3 | funkcje: 2 | ...
 p|  ⟦o⟧HL_NO_JIT=1 hl run skrypt.hl⟦/⟧
-C|HL_JIT_TRACE_THRESHOLD=10 hl run skrypt.hl  ;; kompiluj wcześniej
+C|HL_JIT_TRACE_THRESHOLD=10 hl run skrypt.hl  \\\\ kompiluj wcześniej
 p|
 p|
 2|Adaptacyjny próg dla ciasnych pętli
