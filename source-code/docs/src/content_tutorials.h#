@@ -38,17 +38,17 @@ p|
 p|
 p|
 2|Jak dziala
-C|;; Skrypt uzywa:
-c|;; 1. ping google.com — test internetu
-c|;; 2. jq / grep — odczyt lokalnej wersji z JSON
-c|;; 3. curl — pobierz zdalna wersje
-c|;; 4. sort -V — porownanie semantyczne wersji
-c|;; 5. git clone — pobierz repo
-c|;; 6. hl run unpack.hl — uruchom aktualizacje
+C|\\\\ Skrypt uzywa:
+c|\\\\ 1. ping google.com — test internetu
+c|\\\\ 2. jq / grep — odczyt lokalnej wersji z JSON
+c|\\\\ 3. curl — pobierz zdalna wersje
+c|\\\\ 4. sort -V — porownanie semantyczne wersji
+c|\\\\ 5. git clone — pobierz repo
+c|\\\\ 6. hl run unpack.hl — uruchom aktualizacje
 c|
-c|;; Uruchomienie:
+c|\\\\ Uruchomienie:
 c|hl exec update-hackeros
-c|;; lub:
+c|\\\\ lub:
 c|hl run /usr/share/HackerOS/Scripts/Bin/update-hackeros.hl
 p|
 p|
@@ -65,22 +65,22 @@ p|
 p|
 p|
 2|Instalacja pakietu HL
-C|;; Pakiet tui (type: hl):
+C|\\\\ Pakiet tui (type: hl):
 c|bit install tui
-c|;; → git clone https://github.com/bit-io/tui.git
-c|;; → sprawdza source-code/main.hl
+c|\\\\ → git clone https://github.com/bit-io/tui.git
+c|\\\\ → sprawdza source-code/main.hl
 c|
-c|;; Uzycie w kodzie:
+c|\\\\ Uzycie w kodzie:
 c|# <bit/tui>
 c|-- tui_init
 p|
 p|
 2|Instalacja pakietu Rust
-C|;; Pakiet obsidian (type: rust):
+C|\\\\ Pakiet obsidian (type: rust):
 c|bit install obsidian
-c|;; → git clone ...
-c|;; → cd source-code && cargo build --release
-c|;; → kopiuje binarkę do BIT_HOME/obsidian/",
+c|\\\\ → git clone ...
+c|\\\\ → cd source-code && cargo build --release
+c|\\\\ → kopiuje binarkę do BIT_HOME/obsidian/",
     })
     return out
 end
