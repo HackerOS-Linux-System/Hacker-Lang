@@ -12,6 +12,7 @@ mod core_env
 mod core_proc
 mod core_sys
 mod core_arena
+mod core_ffi
 mod core_quick
 mod core_deps
 mod core_extern
@@ -234,7 +235,6 @@ fn carries_status(n: parser_ast::Node) -> bool is
         parser_ast::Node::HackerOsApi(_, _) => return true
         parser_ast::Node::ExternDef(_, _, _) => return true
         parser_ast::Node::FuncCall(_, _, _) => return true
-        parser_ast::Node::ArenaFuncCall(_, _) => return true
         _ => return false
     end
     return false
@@ -343,7 +343,6 @@ fn missing_var(node: parser_ast::Node, env: core_env::Env) -> string is
         parser_ast::Node::Print(p) => return core_env::missing_in(env, p)
         parser_ast::Node::QuickCall(_, p) => return core_env::missing_in(env, p)
         parser_ast::Node::QuickPipeToVar(_, p, _) => return core_env::missing_in(env, p)
-        parser_ast::Node::ArenaFuncCall(_, p) => return core_env::missing_in(env, p)
         parser_ast::Node::HackerOsApi(_, p) => return core_env::missing_in(env, p)
         parser_ast::Node::ForIn(_, p, _) => return core_env::missing_in(env, p)
         parser_ast::Node::MatchExpr(p, _) => return core_env::missing_in(env, p)
@@ -579,11 +578,11 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env, tail: bool) -> Exec
             env.last_exit = 0
             return ex_ok()
         end
-        parser_ast::Node::ArenaFuncDef(name, size, body) => is
+        parser_ast::Node::ArenaFuncDef(name, size, params, body) => is
+            core_env::define_function(env, name, params, body)
             core_env::define_arena_function(env, name, body, size.size)
             return ex_ok()
         end
-        parser_ast::Node::ArenaFuncCall(name, args) => return exec_arena_call(name, args, env)
         parser_ast::Node::Command(raw, mode, _) => is
             let trimmed: string = str::trim(raw)
             let ec: int = try_builtin_exit(trimmed)
@@ -864,34 +863,6 @@ pub fn exec_node(node: parser_ast::Node, env: core_env::Env, tail: bool) -> Exec
     return ex_ok()
 end
 
-fn exec_arena_call(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> ExecRes is
-    if !core_env::is_arena_function(env, name) is return ex_fatal("Niezdefiniowana arena function: '::" + name + "'") end
-    let i: int = env.aidx.get(name).unwrap_or(0)
-    let body: [parser_ast::Node] = env.abodies[i]
-    let size: int = env.asizes[i]
-    let resolved: string = core_env::resolve_string_parts(env, args)
-    let ctx: core_arena::Arena = core_arena::arena_new(size)
-    let child: core_env::Env = core_env::env_child(env)
-    core_env::set_var(child, "_arena_args", core_env::Value::VStr(resolved))
-    core_env::set_var(child, "_arena_name", core_env::Value::VStr(name))
-    core_env::set_var(child, "_arena_size", core_env::Value::VNum(size + 0.0))
-    let r: ExecRes = exec_seq(body, child, true)
-    if r.fatal != "" is return r end
-    let mut k: int = 0
-    while k < child.names.len() is
-        if child.names[k] != "_arena_args" && child.names[k] != "_arena_name" && child.names[k] != "_arena_size" is
-            match child.vals[k] is
-                core_env::Value::VNil => write_no_op()
-                _ => core_env::set_var(env, child.names[k], child.vals[k])
-            end
-        end
-        k += 1
-    end
-    env.last_exit = child.last_exit
-    if osenv::get("HL_DEBUG") == "1" is core_sys::eprint("[arena] ::" + name + "  " + core_arena::arena_stats(ctx)) end
-    return ex_code(r.code)
-end
-
 ;; ── wartości pojedyncze: 'dosłownie', "z @zmiennymi", $( wyrażenie ), @zmienna ──
 struct Operand is
     pub v: string
@@ -951,16 +922,69 @@ fn list_ref(env: core_env::Env, word: string) -> string is
     return ""
 end
 
+;; `-- nazwa` dla funkcji z areną: ciało działa w kopii środowiska, po zakończeniu
+;; zmienne (poza parametrami) wracają do wywołującego
+fn arena_frame(name: string, args: string, params: [string], values: [core_env::Value], env: core_env::Env) -> core_env::Env is
+    let size: int = env.asizes[env.aidx.get(name).unwrap_or(0)]
+    let child: core_env::Env = core_env::env_child(env)
+    core_env::set_var(child, "_arena_args", core_env::Value::VStr(core_env::resolve_string_parts(env, parser_ast::parse_string_parts(args))))
+    core_env::set_var(child, "_arena_name", core_env::Value::VStr(name))
+    core_env::set_var(child, "_arena_size", core_env::Value::VNum(size + 0.0))
+    let mut k: int = 0
+    while k < params.len() is
+        core_env::set_var(child, params[k], values[k])
+        k += 1
+    end
+    return child
+end
+
+fn arena_export(name: string, params: [string], child: core_env::Env, env: core_env::Env) is
+    let mut k: int = 0
+    while k < child.names.len() is
+        let n: string = child.names[k]
+        if n != "_arena_args" && n != "_arena_name" && n != "_arena_size" && !params.contains(n) is
+            match child.vals[k] is
+                core_env::Value::VNil => write_no_op()
+                _ => core_env::set_var(env, n, child.vals[k])
+            end
+        end
+        k += 1
+    end
+    env.last_exit = child.last_exit
+    if osenv::get("HL_DEBUG") == "1" is
+        let ctx: core_arena::Arena = core_arena::arena_new(env.asizes[env.aidx.get(name).unwrap_or(0)])
+        core_sys::eprint("[arena] " + name + "  " + core_arena::arena_stats(ctx))
+    end
+end
+
+fn call_foreign(name: string, args: string, target: string, env: core_env::Env) -> ExecRes is
+    let values: [string] = []
+    for w in split_args(args) is
+        let o: Operand = operand(w, env)
+        if o.err != "" is return ex_fatal(o.err) end
+        values.push(o.v)
+    end
+    let r: core_ffi::FfiRes = core_ffi::call(env, name, values)
+    if r.fatal != "" is return ex_fatal(r.fatal) end
+    if target != "" is store_output(env, target, r.out) end
+    env.last_exit = 0
+    return ex_ok()
+end
+
 fn call_function(name: string, args: string, target: string, env: core_env::Env) -> ExecRes is
+    if !core_env::has_function(env, name) && core_ffi::has(env, name) is return call_foreign(name, args, target, env) end
     if !core_env::has_function(env, name) is return ex_fatal("Niezdefiniowana funkcja: '" + name + "'") end
     if env.depth >= 512 is return ex_fatal("Przekroczono maksymalną głębokość wywołań (512): '" + name + "'") end
     let params: [string] = core_env::get_params(env, name)
     let words: [string] = split_args(args)
-    if words.len() != params.len() is
+    let in_arena: bool = core_env::is_arena_function(env, name)
+    if words.len() != params.len() && !(in_arena && params.len() == 0) is
         return ex_fatal("funkcja '" + name + "' przyjmuje " + to_string(params.len()) + " argument(ów), podano " + to_string(words.len()))
     end
     let mut values: [core_env::Value] = []
-    for w in words is
+    let mut used: [string] = words
+    if params.len() == 0 is used = [] end
+    for w in used is
         let ln: string = list_ref(env, w)
         if ln != "" is
             values.push(core_env::get_var(env, ln))
@@ -970,31 +994,40 @@ fn call_function(name: string, args: string, target: string, env: core_env::Env)
             values.push(core_env::Value::VStr(o.v))
         end
     end
+    ;; arena: osobna kopia środowiska; zwykła funkcja: środowisko wywołującego
+    let mut frame: core_env::Env = env
+    if in_arena is frame = arena_frame(name, args, params, values, env) end
     ;; parametry są lokalne: po wywołaniu wracają poprzednie wartości
     let mut saved: [core_env::Value] = []
     let mut k: int = 0
-    while k < params.len() is
+    while k < params.len() && !in_arena is
         saved.push(core_env::get_var(env, params[k]))
         core_env::set_var(env, params[k], values[k])
         k += 1
     end
     let caller_line: int = env.line
-    env.depth += 1
-    core_env::remove_var(env, "__ret_list")
-    let mark: int = env.defers.bodies.len()
-    let r: ExecRes = exec_seq(core_env::get_function(env, name), env, true)
-    let defer_failed: bool = run_defers(env, mark)
-    env.depth -= 1
+    frame.depth = env.depth + 1
+    core_env::remove_var(frame, "__ret_list")
+    let mark: int = frame.defers.bodies.len()
+    let r: ExecRes = exec_seq(core_env::get_function(env, name), frame, true)
+    let defer_failed: bool = run_defers(frame, mark)
+    frame.depth -= 1
     env.line = caller_line
-    k = 0
-    while k < params.len() is
-        core_env::set_var(env, params[k], saved[k])
-        k += 1
+    if in_arena is
+        arena_export(name, params, frame, env)
+    else is
+        k = 0
+        while k < params.len() is
+            core_env::set_var(env, params[k], saved[k])
+            k += 1
+        end
     end
     if r.fatal != "" is return r end
     if r.flow == 1 || r.flow == 2 is return ex_fatal("`break`/`continue` poza pętlą w funkcji '" + name + "'") end
     if target != "" is
         if r.flow != 3 is
+            ;; `hl hlib call`: funkcja biblioteczna bez `<-` zwraca pusty napis
+            if target == "__ffi_opt" is return ex_code(r.code) end
             if r.code != 0 is return ex_code(r.code) end
             return ex_fatal("funkcja '" + name + "' nie zwróciła wyniku (`<- wartość`)")
         end
