@@ -16,13 +16,13 @@ c|~> Uzytkownik: @USER
 c|::green tekst na zielono
 p|
 2|Operatory komend
-C|> ls -la              ;; komenda
-c|>> ping -c 1 @host    ;; komenda ze zmiennymi
-c|^> apt update         ;; sudo
-c|-> ./skrypt.sh        ;; izolacja namespace
-c|^-> ./skrypt.sh       ;; sudo + izolacja
-c|*> ls                 ;; przez hsh -c
-c||| hco status         ;; narzedzia HackerOS
+C|> ls -la              \\\\ komenda
+c|>> ping -c 1 @host    \\\\ komenda ze zmiennymi
+c|^> apt update         \\\\ sudo
+c|-> ./skrypt.sh        \\\\ izolacja namespace
+c|^-> ./skrypt.sh       \\\\ sudo + izolacja
+c|*> ls                 \\\\ przez hsh -c
+c||| hco status         \\\\ narzedzia HackerOS
 p|
 2|Tlo i powtorzenia
 C|& python3 -m http.server 8080
@@ -45,9 +45,9 @@ C|% name = HackerOS
 c|% count: int = 42
 c|% price: float = 9.99
 c|% flag: bool = true
-c|=> EDITOR = hedit          ;; export do srodowiska
-c|> hostname |> @host        ;; wynik komendy do zmiennej
-c|$(10 * @count) -> @result  ;; arytmetyka: + - * / % ** i nawiasy
+c|=> EDITOR = hedit          \\\\ export do srodowiska
+c|> hostname |> @host        \\\\ wynik komendy do zmiennej
+c|$(10 * @count) -> @result  \\\\ arytmetyka: + - * / % ** i nawiasy
 p|
 2|Zmienne w komendach sa bezpieczne
 p|  @zmienna w komendzie to zawsze jeden argument, rowniez gdy ma spacje.
@@ -71,7 +71,7 @@ p|
 2|Skladnia
 C|% pliki = [a.txt, 'b c.txt', d.txt]
 c|% pliki += e.txt
-c|> ls *.log |> @linie[]      ;; jedna linia wyniku = jeden element
+c|> ls *.log |> @linie[]      \\\\ jedna linia wyniku = jeden element
 c|
 c|@ f in @pliki
 c|    > wc -l @f
@@ -245,7 +245,7 @@ p|
 p|
 2|Pliki
 C|<< utils.hl
-c|<< config.hl | produkcja    ;; detal w @_import_detail
+c|<< config.hl | produkcja    \\\\ detal w @_import_detail
 p|
 2|Biblioteki
 C|# <main/net>
