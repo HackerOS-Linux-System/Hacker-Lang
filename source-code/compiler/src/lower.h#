@@ -374,7 +374,10 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
             patch(l, skip, end_)
             l.m.funcs.push(compiler_bytecode::FuncEntry { name: name, start: start, count: end_ - start })
         end
-        parser_ast::Node::FuncCall(name, _, _) => emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, name), 0, 0, 0))
+        parser_ast::Node::FuncCall(name, args, _) => is
+            if args != "" is set_var(l, "_arena_args", lower_parts(l, parser_ast::parse_string_parts(args))) end
+            emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, name), 0, 0, 0))
+        end
         parser_ast::Node::QuickCall(name, args) => is
             let ar: int = lower_parts(l, args)
             let dst: int = alloc_reg(l)
@@ -446,19 +449,14 @@ fn lower_node(l: Lw, node: parser_ast::Node) is
             exec_plain(l, load_str(l, "__hl_dirimport__ " + path))
         end
         parser_ast::Node::Block(nodes) => lower_nodes(l, nodes)
-        parser_ast::Node::ArenaFuncDef(name, _, body) => is
+        parser_ast::Node::ArenaFuncDef(name, _, _, body) => is
             let skip: int = jump_ph(l, false, 0)
             let start: int = cur(l)
             lower_nodes(l, body)
             emit(l, ins(compiler_bytecode::Op::Return, -1, 0, 0, 0))
             let end_: int = cur(l)
             patch(l, skip, end_)
-            l.m.funcs.push(compiler_bytecode::FuncEntry { name: "__arena__" + name, start: start, count: end_ - start })
-        end
-        parser_ast::Node::ArenaFuncCall(name, args) => is
-            let ar: int = lower_parts(l, args)
-            set_var(l, "_arena_args", ar)
-            emit(l, ins(compiler_bytecode::Op::CallFunc, cs(l, "__arena__" + name), 0, 0, 0))
+            l.m.funcs.push(compiler_bytecode::FuncEntry { name: name, start: start, count: end_ - start })
         end
         parser_ast::Node::ExternDef(file, rt, body) => is
             lower_nodes(l, body)
