@@ -133,7 +133,7 @@ end
 
 ;; zbuduj archiwum Hacker Lang: źródło .hl jako artefakt `ast` (+ opcjonalny bytecode .hlbc),
 ;; deterministycznie, opcjonalnie podpisane kluczem Ed25519 (hex)
-pub fn build_archive(name: string, version: string, source: string, bytecode: string, out_path: string, signing_key_hex: string) -> string is
+pub fn build_archive(name: string, version: string, source: string, bytecode: string, out_path: string, signing_key_hex: string, fns: [string], arity: [int], natives: [string], targets: [string], kinds: [string]) -> string is
     let b = hlib::builder_new(name, version, LANG_HL)
     match b is
         option::Result::Err(e) => return hlib::error_text(e)
@@ -142,6 +142,39 @@ pub fn build_archive(name: string, version: string, source: string, bytecode: st
             match r1 is
                 option::Result::Err(e1) => return hlib::error_text(e1)
                 option::Result::Ok(_) => write_no_op()
+            end
+            ;; fasada C-ABI: eksporty (wszystko `cstr`) i biblioteki natywne
+            let items: [string] = []
+            let mut i: int = 0
+            while i < fns.len() is
+                let params: [string] = []
+                let sig: [string] = []
+                let mut k: int = 0
+                while k < arity[i] is
+                    params.push("{\"type\":\"cstr\"}")
+                    sig.push("a" + to_string(k) + ": string")
+                    k += 1
+                end
+                items.push("{\"name\":" + hlib::quote_json(fns[i]) + ",\"kind\":\"function\",\"signature\":" + hlib::quote_json("fn " + fns[i] + "(" + str::join(sig, ", ") + ") -> string") + ",\"params\":[" + str::join(params, ",") + "],\"returns\":{\"type\":\"cstr\"},\"generic\":false,\"is_macro\":false,\"api\":" + hlib::quote_json("hksh_" + str::replace_all(name, "-", "_") + "_" + fns[i]) + "}")
+                i += 1
+            end
+            if items.len() > 0 is
+                let parsed = hlib::parse_exports_text("[" + str::join(items, ",") + "]")
+                match parsed is
+                    option::Result::Err(e5) => return hlib::error_text(e5)
+                    option::Result::Ok(exports) => is
+                        for x in exports is bld.exports.push(x) end
+                    end
+                end
+            end
+            let mut j: int = 0
+            while j < natives.len() is
+                let added = hlib::add_file(bld, "native/" + targets[j] + "/" + core_sys::basename(natives[j]), kinds[j], targets[j], natives[j])
+                match added is
+                    option::Result::Err(e4) => return hlib::error_text(e4)
+                    option::Result::Ok(_) => write_no_op()
+                end
+                j += 1
             end
             if bytecode != "" is
                 let r2 = hlib::add_bytecode(bld, hlib::buf_from_str(bytecode))
