@@ -1,0 +1,130 @@
+using "2026"
+;; hlib_facade — fasada C-ABI dla biblioteki Hacker Lang (spec §9, §11, §13).
+;; `.so` / `.a` niesie źródło `.hl` i dla każdej funkcji `: nazwa …` wystawia
+;; symbol `hksh_<lib>_<nazwa>(cstr…) -> cstr`. Wywołanie uruchamia `hl hlib call`,
+;; więc program H# / HackerScript potrzebuje zainstalowanego `hl` (albo HL_BIN).
+use "std -> strings" from "str"
+use "std -> fs" from "fs"
+mod parser_ast
+mod parser_parser
+mod core_sys
+
+struct Facade is
+    pub err: string
+    pub fns: [string]
+    pub arity: [int]
+    pub natives: [string]
+    pub targets: [string]
+    pub kinds: [string]
+    pub dir: string
+end
+
+fn fail(msg: string) -> Facade is
+    return Facade { err: msg, fns: [], arity: [], natives: [], targets: [], kinds: [], dir: "" }
+end
+
+let RUNTIME: string = "static _Thread_local char *hl_ret;\nstatic void hl_die(const char *m, int c) { fprintf(stderr, \"[hlib/hl] %s\\n\", m); exit(c); }\nstatic const char *hl_call(const char *fn, int argc, const char *const *args) {\n  char src[] = \"/tmp/hlffi-XXXXXX.hl\", out[] = \"/tmp/hlffi-XXXXXX\";\n  int fd = mkstemps(src, 3); if (fd < 0) hl_die(\"mkstemps\", 1);\n  if (write(fd, HL_SRC, sizeof HL_SRC) != (ssize_t)sizeof HL_SRC) hl_die(\"write\", 1); close(fd);\n  int fo = mkstemp(out); if (fo < 0) hl_die(\"mkstemp\", 1); close(fo);\n  const char *hl = getenv(\"HL_BIN\"); if (!hl || !*hl) hl = \"hl\";\n  const char *av[argc + 7]; int n = 0;\n  av[n++] = hl; av[n++] = \"hlib\"; av[n++] = \"call\"; av[n++] = src; av[n++] = fn; av[n++] = out;\n  for (int i = 0; i < argc; i++) av[n++] = args[i] ? args[i] : \"\";\n  av[n] = NULL; fflush(NULL);\n  pid_t pid = fork(); if (pid < 0) hl_die(\"fork\", 1);\n  if (pid == 0) { execvp(hl, (char *const *)av); _exit(127); }\n  int st = 0; while (waitpid(pid, &st, 0) < 0) { if (errno != EINTR) hl_die(\"waitpid\", 1); }\n  int code = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);\n  if (code) { unlink(src); unlink(out); hl_die(code == 127 ? \"brak programu `hl` (ustaw HL_BIN)\" : \"wywolanie funkcji Hacker Lang nieudane\", code); }\n  FILE *f = fopen(out, \"rb\"); if (!f) hl_die(\"brak wyniku\", 1);\n  size_t cap = 256, len = 0, got; char *buf = malloc(cap);\n  while (buf && (got = fread(buf + len, 1, cap - len - 1, f)) > 0) { len += got; if (len + 1 >= cap) buf = realloc(buf, cap *= 2); }\n  if (!buf) hl_die(\"brak pamieci\", 1);\n  buf[len] = 0; fclose(f); unlink(src); unlink(out);\n  free(hl_ret); hl_ret = buf; return hl_ret;\n}\n"
+
+fn c_bytes(s: string) -> string is
+    let mut out: string = ""
+    let mut line: string = ""
+    let mut i: int = 0
+    while i < s.len() is
+        line = line + to_string(byte_at(s, i)) + ","
+        if line.len() > 200 is
+            out = out + line + "\n"
+            line = ""
+        end
+        i += 1
+    end
+    return out + line
+end
+
+fn export_name(n: string) -> string is
+    return str::replace_all(n, "-", "_")
+end
+
+pub fn build(name: string, source: string) -> Facade is
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(source)
+    if p.err != "" is return fail("błąd składni w bibliotece: " + p.err) end
+    let fns: [string] = []
+    let arity: [int] = []
+    let hl_names: [string] = []
+    for n in p.nodes is
+        match n is
+            parser_ast::Node::FuncDef(fname, params, _) => is
+                if !fname.starts_with("_") is
+                    hl_names.push(fname)
+                    fns.push(export_name(fname))
+                    arity.push(params.len())
+                end
+            end
+            parser_ast::Node::ArenaFuncDef(aname, _, aparams, _) => is
+                if !aname.starts_with("_") is
+                    hl_names.push(aname)
+                    fns.push(export_name(aname))
+                    arity.push(aparams.len())
+                end
+            end
+            _ => is end
+        end
+    end
+    if fns.len() == 0 is return Facade { err: "", fns: [], arity: [], natives: [], targets: [], kinds: [], dir: "" } end
+    if core_sys::which("gcc") == "" || core_sys::which("ar") == "" is return fail("fasada C-ABI wymaga gcc i ar (`sudo apt install build-essential`); `--no-ffi` buduje samo `ast`") end
+    let lib: string = str::replace_all(name, "-", "_")
+    let mut c: string = "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n#include <errno.h>\n#include <unistd.h>\n#include <sys/types.h>\n#include <sys/wait.h>\nstatic const unsigned char HL_SRC[] = {\n" + c_bytes(source) + "\n};\n" + RUNTIME
+    let mut i: int = 0
+    while i < fns.len() is
+        let params: [string] = []
+        let args: [string] = []
+        let mut k: int = 0
+        while k < arity[i] is
+            params.push("const char *a" + to_string(k))
+            args.push("a" + to_string(k))
+            k += 1
+        end
+        let mut proto: string = str::join(params, ", ")
+        if arity[i] == 0 is proto = "void" end
+        let mut arr: string = str::join(args, ", ")
+        if arity[i] == 0 is arr = "0" end
+        c = c + "const char *hksh_" + lib + "_" + fns[i] + "(" + proto + ") { const char *v[] = { " + arr + " }; return hl_call(\"" + hl_names[i] + "\", " + to_string(arity[i]) + ", v); }\n"
+        i += 1
+    end
+    let tmp: string = fs::temp_file("hl_facade_")
+    fs::remove(tmp)
+    core_sys::mkdir_p(tmp)
+    fs::write(tmp + "/facade.c", c)
+    let natives: [string] = []
+    let targets: [string] = []
+    let kinds: [string] = []
+    let arch: string = str::trim(core_sys::run_capture("uname -m").out)
+    let builds: [string] = ["gcc", "gnu"]
+    if core_sys::which("musl-gcc") != "" is
+        builds.push("musl-gcc")
+        builds.push("musl")
+    end
+    let mut b: int = 0
+    while b < builds.len() is
+        let cc: string = builds[b]
+        let flavor: string = builds[b + 1]
+        let dir: string = tmp + "/" + flavor
+        core_sys::mkdir_p(dir)
+        let obj: string = dir + "/facade.o"
+        let a: string = dir + "/lib" + lib + ".a"
+        let r: core_sys::Run = core_sys::run_capture(cc + " -O2 -fPIC -c " + core_sys::sq(tmp + "/facade.c") + " -o " + core_sys::sq(obj) + " 2>&1 && ar rcsD " + core_sys::sq(a) + " " + core_sys::sq(obj) + " 2>&1")
+        if r.code != 0 is return fail("kompilacja fasady (" + flavor + ") nieudana:\n" + r.out) end
+        natives.push(a)
+        targets.push(arch + "-unknown-linux-" + flavor)
+        kinds.push("static_lib")
+        if flavor == "gnu" is
+            let so: string = dir + "/lib" + lib + ".so"
+            let rs: core_sys::Run = core_sys::run_capture("gcc -shared " + core_sys::sq(obj) + " -o " + core_sys::sq(so) + " 2>&1")
+            if rs.code != 0 is return fail("linkowanie fasady .so nieudane:\n" + rs.out) end
+            natives.push(so)
+            targets.push(arch + "-unknown-linux-gnu")
+            kinds.push("shared_object")
+        end
+        b += 2
+    end
+    return Facade { err: "", fns: fns, arity: arity, natives: natives, targets: targets, kinds: kinds, dir: tmp }
+end
