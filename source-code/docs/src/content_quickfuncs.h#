@@ -12,7 +12,7 @@ p|
 p|
 2|Uzycie
 C|::upper hello world
-c|;; HELLO WORLD
+c|\\\\ HELLO WORLD
 c|
 c|::exists /etc/passwd
 c|? ok
