@@ -206,18 +206,20 @@ end
 fn quick_call(vm: Vm, name: string, arg: string, print_it: bool) -> string is
     let args: [parser_ast::StringPart] = [parser_ast::StringPart::Literal(arg)]
     let env: core_env::Env = jit_runtime::to_env(vm.st)
-    let cap: core_quick::QuickRes = core_quick::exec_quick_capture(name, args, env)
-    if cap.fatal == "" is
-        let out: string = core_env::value_to_string(core_env::get_var(env, "__quick_out"))
-        if print_it is write(out) end
-        set_status(vm, cap.code)
-        return out
+    if print_it is
+        let q: core_quick::QuickRes = core_quick::exec_quick(name, args, env)
+        if q.fatal != "" is vm.err = q.fatal end
+        jit_runtime::from_env(vm.st, env)
+        set_status(vm, q.code)
+        return ""
     end
-    let q: core_quick::QuickRes = core_quick::exec_quick(name, args, env)
-    if q.fatal != "" is vm.err = q.fatal end
-    jit_runtime::from_env(vm.st, env)
-    set_status(vm, q.code)
-    return ""
+    let cap: core_quick::QuickRes = core_quick::exec_quick_capture(name, args, env)
+    if cap.fatal != "" is
+        vm.err = cap.fatal
+        return ""
+    end
+    set_status(vm, cap.code)
+    return core_env::value_to_string(core_env::get_var(env, "__quick_out"))
 end
 
 ;; ── pętla wykonania ──────────────────────────────────────────────────────────
