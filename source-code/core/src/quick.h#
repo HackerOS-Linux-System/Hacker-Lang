@@ -65,79 +65,79 @@ fn rev_str(s: string) -> string is
     return str::reverse(s)
 end
 
-pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> QuickRes is
+fn run_quick(name: string, args: [parser_ast::StringPart], env: core_env::Env, out: [string]) -> QuickRes is
     let a: string = str::trim(core_env::resolve_string_parts(env, args))
     if name == "upper" is
-        write(str::to_upper(a))
+        out.push(str::to_upper(a))
         return qok()
     end
     if name == "lower" is
-        write(str::to_lower(a))
+        out.push(str::to_lower(a))
         return qok()
     end
     if name == "len" is
-        write(to_string(a.len()))
+        out.push(to_string(a.len()))
         return qok()
     end
     if name == "trim" is
-        write(str::trim(a))
+        out.push(str::trim(a))
         return qok()
     end
     if name == "rev" is
-        write(rev_str(a))
+        out.push(rev_str(a))
         return qok()
     end
     if name == "repeat" is
         let p: [string] = split_last(a)
-        write(str::repeat(p[0], parser_ast::str_to_int_safe(p[1])))
+        out.push(str::repeat(p[0], parser_ast::str_to_int_safe(p[1])))
         return qok()
     end
     if name == "replace" is
         let parts: [string] = str::splitn(a, " ", 3)
         if parts.len() < 3 is return qfatal(":: replace wymaga: :: replace <text> <from> <to>") end
-        write(str::replace_all(parts[0], parts[1], parts[2]))
+        out.push(str::replace_all(parts[0], parts[1], parts[2]))
         return qok()
     end
     if name == "contains" is
         let p: [string] = split_last(a)
         let r: bool = p[0].contains(p[1])
-        write(to_string(r))
+        out.push(to_string(r))
         return set_bool(env, r)
     end
     if name == "startswith" is
         let p: [string] = split_last(a)
         let r: bool = p[0].starts_with(p[1])
-        write(to_string(r))
+        out.push(to_string(r))
         return set_bool(env, r)
     end
     if name == "endswith" is
         let p: [string] = split_last(a)
         let r: bool = p[0].ends_with(p[1])
-        write(to_string(r))
+        out.push(to_string(r))
         return set_bool(env, r)
     end
     if name == "shellsafe" is return set_bool(env, is_safe(a, "\"'$;|&`\\<>(){}!*?")) end
     if name == "quotesafe" is return set_bool(env, is_safe(a, "\"$`\\'")) end
     if name == "split" is
         let p: [string] = split_last(a)
-        for x in str::split(p[0], p[1]) is write(x) end
+        for x in str::split(p[0], p[1]) is out.push(x) end
         return qok()
     end
     if name == "lines" is
-        for l in str::split(a, "\n") is write(l) end
+        for l in str::split(a, "\n") is out.push(l) end
         return qok()
     end
     if name == "words" is
-        for w in str::split_whitespace(a) is write(w) end
+        for w in str::split_whitespace(a) is out.push(w) end
         return qok()
     end
     if name == "abs" is
         let n: f64 = fnum(a)
-        if n < 0.0 is write(core_env::num_to_string(0.0 - n)) else is write(core_env::num_to_string(n)) end
+        if n < 0.0 is out.push(core_env::num_to_string(0.0 - n)) else is out.push(core_env::num_to_string(n)) end
         return qok()
     end
     if name == "ceil" || name == "floor" || name == "round" is
-        write(quick_round(name, fnum(a)))
+        out.push(quick_round(name, fnum(a)))
         return qok()
     end
     if name == "max" || name == "min" is
@@ -147,47 +147,47 @@ pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::E
         let mut r: f64 = y
         if name == "max" && x > y is r = x end
         if name == "min" && x < y is r = x end
-        write(core_env::num_to_string(r))
+        out.push(core_env::num_to_string(r))
         return qok()
     end
     if name == "rand" is
         let seed: int = t::now_ms() * 6364136223 + 1442695040
-        write(to_string((seed / 7) % 100))
+        out.push(to_string((seed / 7) % 100))
         return qok()
     end
     if name == "env" is
         let v: string = osenv::get(a)
-        write(v)
+        out.push(v)
         if v == "" is return qerr(1) end
         return qok()
     end
     if name == "env-path" is
         let p: string = core_config::active_env_path(core_config::load_config())
-        write(p)
+        out.push(p)
         if p == "" is return qerr(1) end
         return qok()
     end
     if name == "getenv" is
         let v: string = osenv::get(a)
         if v == "" is return qerr(1) end
-        core_sys::system("printf '%s' " + core_sys::sq(v))
+        out.push(v)
         return qok()
     end
     if name == "date" is
-        write(core_sys::trim_nl(core_sys::run_capture("date +%Y-%m-%d").out))
+        out.push(core_sys::trim_nl(core_sys::run_capture("date +%Y-%m-%d").out))
         return qok()
     end
     if name == "time" is
-        write(core_sys::trim_nl(core_sys::run_capture("date +%H:%M:%S").out))
+        out.push(core_sys::trim_nl(core_sys::run_capture("date +%H:%M:%S").out))
         return qok()
     end
     if name == "pid" is
-        write(to_string(os::pid()))
+        out.push(to_string(os::pid()))
         return qok()
     end
     if name == "which" is
         let p: string = core_sys::which(a)
-        write(p)
+        out.push(p)
         if p == "" is return qerr(1) end
         return qok()
     end
@@ -195,16 +195,16 @@ pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::E
     if name == "isdir" is return set_bool(env, fs::is_dir(a)) end
     if name == "isfile" is return set_bool(env, fs::is_file(a)) end
     if name == "basename" is
-        write(core_sys::basename(a))
+        out.push(core_sys::basename(a))
         return qok()
     end
     if name == "dirname" is
-        write(core_sys::dirname(a))
+        out.push(core_sys::dirname(a))
         return qok()
     end
     if name == "read" is
         if !fs::exists(a) is return qfatal(":: read '" + a + "': No such file or directory (os error 2)") end
-        core_sys::system("cat " + core_sys::sq(a))
+        out.push(fs::read(a))
         return qok()
     end
     if name == "set" is
@@ -213,11 +213,11 @@ pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::E
         return qok()
     end
     if name == "get" is
-        write(core_env::value_to_string(core_env::get_var(env, a)))
+        out.push(core_env::value_to_string(core_env::get_var(env, a)))
         return qok()
     end
     if name == "type" is
-        write(core_env::value_type_name(core_env::get_var(env, a)))
+        out.push(core_env::value_type_name(core_env::get_var(env, a)))
         return qok()
     end
     if name == "unset" is
@@ -225,36 +225,73 @@ pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::E
         return qok()
     end
     if name == "nl" is
-        write("")
+        out.push("")
         return qok()
     end
     if name == "hr" is
         let mut w: int = 60
         if parser_ast::is_int_str(a) is w = parser_ast::str_to_int_safe(a) end
-        write(str::repeat("─", w))
+        out.push(str::repeat("─", w))
         return qok()
     end
     if name == "bold" is
-        write("\x1b[1m" + a + "\x1b[0m")
+        out.push("\x1b[1m" + a + "\x1b[0m")
         return qok()
     end
     if name == "red" is
-        write("\x1b[31m" + a + "\x1b[0m")
+        out.push("\x1b[31m" + a + "\x1b[0m")
         return qok()
     end
     if name == "green" is
-        write("\x1b[32m" + a + "\x1b[0m")
+        out.push("\x1b[32m" + a + "\x1b[0m")
         return qok()
     end
     if name == "yellow" is
-        write("\x1b[33m" + a + "\x1b[0m")
+        out.push("\x1b[33m" + a + "\x1b[0m")
         return qok()
     end
     if name == "cyan" is
-        write("\x1b[36m" + a + "\x1b[0m")
+        out.push("\x1b[36m" + a + "\x1b[0m")
         return qok()
     end
-    return qfatal("Nieznana quick-funkcja '::" + name + "'. Zdefiniuj ją jako arena function: :: " + name + " <4k> def ... done")
+    if core_env::has_function(env, name) is
+        return qfatal("`::` to tylko wbudowane quick-funkcje — własną funkcję `" + name + "` wywołaj `-- " + name + "`")
+    end
+    return qfatal("Nieznana quick-funkcja '::" + name + "'. Własne funkcje definiuje się `: " + name + " def` (arena: `: " + name + " <4k> def`) i wywołuje `-- " + name + "`")
+end
+
+;; `:: nazwa args` — wynik na stdout. Własne funkcje i areny wywołuje się `-- nazwa`.
+pub fn exec_quick(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> QuickRes is
+    let out: [string] = []
+    let r: QuickRes = run_quick(name, args, env, out)
+    if name == "getenv" || name == "read" is
+        ;; surowa treść, bez dodatkowego znaku nowej linii
+        for x in out is core_sys::system("printf '%s' " + core_sys::sq(x)) end
+    else is
+        for x in out is write(x) end
+    end
+    return r
+end
+
+;; `:: nazwa args |> @var` — każda quick-funkcja zwracająca wartość; wiele linii łączy `\n`
+pub fn exec_quick_capture(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> QuickRes is
+    let out: [string] = []
+    let r: QuickRes = run_quick(name, args, env, out)
+    if r.fatal != "" is return r end
+    if name == "set" || name == "unset" is return qfatal(":: " + name + " niczego nie zwraca — usuń `|>`") end
+    ;; predykaty (contains, exists, isfile…) ustawiają status; przy przechwyceniu to wartość
+    if is_predicate(name) is
+        let mut v: string = "false"
+        if r.code == 0 is v = "true" end
+        core_env::set_var(env, "__quick_out", core_env::Value::VStr(v))
+        return qok()
+    end
+    core_env::set_var(env, "__quick_out", core_env::Value::VStr(str::join(out, "\n")))
+    return qok()
+end
+
+fn is_predicate(name: string) -> bool is
+    return ["contains", "startswith", "endswith", "shellsafe", "quotesafe", "exists", "isdir", "isfile"].contains(name)
 end
 
 fn quick_round(kind: string, n: f64) -> string is
@@ -274,28 +311,4 @@ fn quick_round(kind: string, n: f64) -> string is
     end
     if tf - n >= 0.5 is return to_string(t - 1) end
     return to_string(t)
-end
-
-;; wersja z przechwyceniem (`:: nazwa args |> @var`); fatal != "" gdy nieobsługiwane
-pub fn exec_quick_capture(name: string, args: [parser_ast::StringPart], env: core_env::Env) -> QuickRes is
-    let a: string = str::trim(core_env::resolve_string_parts(env, args))
-    let mut out: string = ""
-    if name == "upper" is out = str::to_upper(a)
-    elsif name == "lower" is out = str::to_lower(a)
-    elsif name == "len" is out = to_string(a.len())
-    elsif name == "trim" is out = str::trim(a)
-    elsif name == "rev" is out = rev_str(a)
-    elsif name == "env" || name == "getenv" is out = osenv::get(a)
-    elsif name == "pid" is out = to_string(os::pid())
-    elsif name == "basename" is out = core_sys::basename(a)
-    elsif name == "dirname" is out = core_sys::dirname(a)
-    elsif name == "abs" is
-        let n: f64 = fnum(a)
-        if n < 0.0 is out = core_env::num_to_string(0.0 - n) else is out = core_env::num_to_string(n) end
-    elsif name == "ceil" || name == "floor" || name == "round" is out = quick_round(name, fnum(a))
-    elsif name == "env-path" is out = core_config::active_env_path(core_config::load_config())
-    elsif name == "which" is out = core_sys::which(a)
-    else is return qfatal(":: " + name + " nie obsługuje przechwycenia (|>). Użyj >> zamiast ::") end
-    core_env::set_var(env, "__quick_out", core_env::Value::VStr(out))
-    return qok()
 end
