@@ -124,13 +124,15 @@ fn print_help() is
   WHILE:     ?~ warunek ... done   -- break, continue
   REPEAT:    _3 > komenda
   FUNC:      : nazwa a b def ... <- wynik ... done
+  ARENA:     : nazwa <4k> a def ... done   -- funkcja z areną, też przez --
+  QUICK:     :: upper tekst [|> @var]  -- tylko wbudowane quick-funkcje
   CALL:      -- nazwa x 'y z' |> @var
   GOROUTINE: :* [nazwa] def ... done
   CHANNEL:   :** k      *-- k wartość      *-- k |> @var
   IMPORT:    << plik.hl   # <main/lib>   # <bit/lib>   # <github/u/r>
   DEP:       // narzędzie
   HACKEROS:  || narzędzie args
-  COMMENTS:  ;; linia   /// doc
+  COMMENTS:  \\\\ linia   \\\\\\ doc   blok: \\\\ ... \\\\ (same w linii)
   BUILTINS:  cd, vars, funcs, help, clear, exit
 "))
 end
@@ -206,6 +208,7 @@ fn editor_loop(env: core_env::Env, ctx: string, show_hint: bool) is
     if show_hint is write(colors::bright_black("  Wpisz 'help' aby zobaczyć składnię. Ctrl+D aby wyjść.\n")) end
     let mut buf: string = ""
     let mut in_multi: bool = false
+    let mut in_comment: bool = false
     while true is
         let mut prompt: string = render_prompt(env.last_exit)
         if in_multi is prompt = "  " + colors::bold(colors::bright_blue("...")) + " " end
@@ -215,6 +218,12 @@ fn editor_loop(env: core_env::Env, ctx: string, show_hint: bool) is
             break
         end
         let t: string = str::trim(r[0])
+        ;; blok komentarza Hacker Lang: linia `\\` otwiera i zamyka
+        if t == "\\\\" is
+            in_comment = !in_comment
+            continue
+        end
+        if in_comment is continue end
         if t == "" is
             if in_multi is
                 let src: string = buf
