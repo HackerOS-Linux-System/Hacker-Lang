@@ -181,7 +181,7 @@ pub fn parse_profile(name: string, text: string, path: string) -> Profile is
     let mut n: int = 0
     for raw in str::split(text, "\n") is
         n += 1
-        let sc: int = raw.index_of(";;")
+        let sc: int = raw.index_of("\\\\")
         let mut l0: string = raw
         if sc >= 0 is l0 = str::slice(raw, 0, sc) end
         let line: string = str::trim(l0)
