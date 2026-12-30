@@ -1,6 +1,4 @@
 using "2026"
-;; parser_gen — generacje języka (`using <gen N>`), shebang, ImportDecl, ExternRuntime
-;; (port parser/gen.rs, shebang.rs, import_spec.rs, extern_spec.rs).
 use "std -> strings" from "str"
 mod parser_ast
 
@@ -73,7 +71,7 @@ pub fn extract_gen(source: string) -> Gen is
     while i < lines.len() && i < 10 is
         let t: string = str::trim(lines[i])
         i += 1
-        if t.starts_with("#!") || t.starts_with(";;") || t.starts_with("//") || t == "" is continue end
+        if t.starts_with("#!") || t.starts_with("\\\\") || t.starts_with("//") || t == "" is continue end
         if t.starts_with("using") is
             let g: Gen = parse_gen_declaration(t)
             if g.err != "" is return Gen { n: HL_DEFAULT_GEN, err: g.err } end
