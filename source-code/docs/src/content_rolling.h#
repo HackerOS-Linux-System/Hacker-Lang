@@ -12,7 +12,7 @@ p|
 p|
 2|Opis
 p|  ROLLING to kanał najnowszych funkcji Hacker Lang,
-p|  ktore wejda do gen 3. Uzywaj ⟦o⟧using <rolling>⟦/⟧.
+p|  ktore wejda do gen 3. W v1.0 nie ma deklaracji `using`.
 p|
 p|
 2|Zawiera
@@ -22,12 +22,11 @@ p|  • Nowe quick-functions przed oficjalnym wydaniem
 p|  • Rozszerzona integracja z HackerOS API
 p|
 p|
-2|Deklaracja
+2|Przyklad
 C|#!/usr/bin/env hl
-c|using <rolling>
 c|
-c|;; Masz dostep do wszystkich funkcji gen 1 + gen 2
-c|;; + najnowszych eksperymentalnych dodatków
+c|\\\\ Masz dostep do wszystkich funkcji gen 1 + gen 2
+c|\\\\ + najnowszych eksperymentalnych dodatków
 p|
 p|
 2|Status
@@ -44,20 +43,20 @@ p|
 2|Planowane
 p|  Planowane funkcje gen 3 (nie wszystkie dostepne w ROLLING):
 p|
-C|;; Gen 3 — planowane funkcje:
+C|\\\\ Gen 3 — planowane funkcje:
 c|
-c|;; Async/await:
-c|;; @~ komenda             -- asynchroniczna komenda
+c|\\\\ Async/await:
+c|\\\\ @~ komenda             -- asynchroniczna komenda
 c|
-c|;; Closures:
-c|;; :> nazwa = {{ ... }}    -- closure
+c|\\\\ Closures:
+c|\\\\ :> nazwa = {{ ... }}    -- closure
 c|
-c|;; Rozszerzone typy:
-c|;; % m: map = {{ k: v }}   -- mapa
-c|;; % l: list = [1,2,3]  -- lista
+c|\\\\ Rozszerzone typy:
+c|\\\\ % m: map = {{ k: v }}   -- mapa
+c|\\\\ % l: list = [1,2,3]  -- lista
 c|
-c|;; Natywny HTTP:
-c|;; >> http.get https://...  |> @response
+c|\\\\ Natywny HTTP:
+c|\\\\ >> http.get https://...  |> @response
 p|
 p|
 2|Sledz
