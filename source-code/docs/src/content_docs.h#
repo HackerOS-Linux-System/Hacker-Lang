@@ -16,9 +16,9 @@ p|Napisana w H# (wcześniej Go + Bubble Tea), bez zależności
 p|zewnętrznych — tryb raw, klawisze i rysowanie są w module tty/view.
 p|
 2|Uruchamianie
-C|hl docs            ;; przez interpreter
-c|hl-docs            ;; bezpośrednio
-c|hl-docs -v         ;; wersja
+C|hl docs            \\\\ przez interpreter
+c|hl-docs            \\\\ bezpośrednio
+c|hl-docs -v         \\\\ wersja
 p|
 2|Zmienne środowiskowe
 p|  ⟦o⟧HL_DOCS_MOUSE⟦/⟧  włącza kółko myszy (domyślnie WYŁĄCZONE — w części terminali,
