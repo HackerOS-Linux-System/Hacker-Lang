@@ -9,6 +9,10 @@ use "bit -> hlib" from "hlib"
 mod parser_ast
 mod core_sys
 mod hlib_main
+mod hlib_facade
+mod core_env
+mod core_exec
+mod parser_parser
 
 fn ok_line(msg: string) is write(colors::bold(colors::green("✓")) + " " + msg) end
 fn err_line(msg: string) is core_sys::eprint(colors::bold(colors::red("BŁĄD")) + " " + msg) end
@@ -53,6 +57,7 @@ end
 fn json_s(s: string) -> string is return hlib::quote_json(s) end
 
 pub fn run(action: string, args: [string]) -> int is
+    if action == "call" is return cmd_call(args) end
     if action == "build" is return cmd_build(args) end
     if action == "inspect" is return cmd_inspect(args) end
     if action == "verify" is return cmd_verify(args) end
@@ -108,12 +113,56 @@ fn cmd_build(args: [string]) -> int is
             return 1
         end
     end
-    let e: string = hlib_main::build_archive(stem, version, source, bytecode, out, key)
+    let mut fac: hlib_facade::Facade = hlib_facade::Facade { err: "", fns: [], arity: [], natives: [], targets: [], kinds: [], dir: "" }
+    if !has_flag(args, "--no-ffi") is fac = hlib_facade::build(stem, source) end
+    if fac.err != "" is
+        err_line(fac.err)
+        return 1
+    end
+    let e: string = hlib_main::build_archive(stem, version, source, bytecode, out, key, fac.fns, fac.arity, fac.natives, fac.targets, fac.kinds)
+    if fac.dir != "" is core_sys::system("rm -rf " + core_sys::sq(fac.dir)) end
     if e != "" is
         err_line("Budowa .hlib: " + e)
         return 1
     end
     ok_line(colors::bright_white(out) + " (" + stem + " " + version + "), " + to_string(fs::size(out)) + " B" + sig_note(key))
+    return 0
+end
+
+;; `hl hlib call <lib.hl> <funkcja> <plik-wyniku> [args...]` — używane przez fasadę C-ABI.
+;; Argumenty trafiają do zmiennych, nigdy nie są parsowane jako kod.
+fn cmd_call(args: [string]) -> int is
+    if args.len() < 3 is
+        err_line("Użycie: hl hlib call <lib.hl> <funkcja> <plik-wyniku> [args...]")
+        return 2
+    end
+    let p: parser_parser::ParseOut = parser_parser::parse_source_with_meta(fs::read(args[0]))
+    if p.err != "" is
+        err_line(p.err)
+        return 1
+    end
+    let env: core_env::Env = core_env::env_new()
+    let loaded: core_exec::ExecRes = core_exec::exec_nodes(p.nodes, env)
+    if loaded.fatal != "" is
+        err_line(loaded.fatal)
+        return 1
+    end
+    let refs: [string] = []
+    let mut i: int = 3
+    while i < args.len() is
+        let v: string = "_ffi_" + to_string(i - 3)
+        core_env::set_var(env, v, core_env::Value::VStr(args[i]))
+        refs.push("@" + v)
+        i += 1
+    end
+    let r: core_exec::ExecRes = core_exec::exec_nodes([parser_ast::Node::FuncCall(args[1], str::join(refs, " "), "__ffi_opt")], env)
+    if r.fatal != "" is
+        err_line(r.fatal)
+        return 1
+    end
+    let mut out: string = ""
+    if core_env::has_var(env, "__ffi_opt") is out = core_env::value_to_string(core_env::get_var(env, "__ffi_opt")) end
+    fs::write(args[2], out)
     return 0
 end
 
