@@ -3,14 +3,14 @@
 % CRYPTO_SHA1_CMD   = sha1sum
 % CRYPTO_SHA512_CMD = sha512sum
 
-;; SHA256 pliku lub stringa
+\\ SHA256 pliku lub stringa
 : crypto_sha256_file def
-    ;; % _crypto_file = /sciezka && -- crypto_sha256_file → @_crypto_hash
+    \\ % _crypto_file = /sciezka && -- crypto_sha256_file → @_crypto_hash
     >> sha256sum @_crypto_file | cut -d' ' -f1 |> @_crypto_hash
 done
 
 : crypto_sha256_str def
-    ;; % _crypto_str = tekst && -- crypto_sha256_str → @_crypto_hash
+    \\ % _crypto_str = tekst && -- crypto_sha256_str → @_crypto_hash
     >> printf '%s' @_crypto_str | sha256sum | cut -d' ' -f1 |> @_crypto_hash
 done
 
@@ -26,15 +26,15 @@ done
     >> printf '%s' @_crypto_str | base64 -d |> @_crypto_result
 done
 
-;; Generuj losowy token (hex)
+\\ Generuj losowy token (hex)
 : crypto_random_hex def
-    ;; % _crypto_len = 32 && -- crypto_random_hex → @_crypto_result
+    \\ % _crypto_len = 32 && -- crypto_random_hex → @_crypto_result
     >> dd if=/dev/urandom bs=1 count=@_crypto_len 2>/dev/null | xxd -p | tr -d '\n' |> @_crypto_result
 done
 
-;; Weryfikacja hash
+\\ Weryfikacja hash
 : crypto_verify def
-    ;; % _crypto_file = plik && % _crypto_expected = hash && -- crypto_verify
+    \\ % _crypto_file = plik && % _crypto_expected = hash && -- crypto_verify
     -- crypto_sha256_file
     >> test "@_crypto_hash" = "@_crypto_expected"
 done
