@@ -1,0 +1,4 @@
+\\\ Biblioteka main/colors
+# <main/colors>
+~> @COLOR_GREEN OK @COLOR_RESET
+~> @COLOR_BOLD nagłówek @COLOR_RESET
