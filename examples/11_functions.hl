@@ -1,0 +1,13 @@
+\\\ Funkcje z parametrami i wynikiem
+: add a b def
+    $( @a + @b ) -> @r
+    <- @r
+done
+
+: greet who def
+    ~> cześć, @who
+done
+
+-- add 2 3 |> @x
+~> 2 + 3 = @x
+-- greet świecie
