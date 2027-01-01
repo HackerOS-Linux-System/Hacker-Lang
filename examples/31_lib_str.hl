@@ -1,0 +1,7 @@
+\\\ Biblioteka main/str
+# <main/str>
+% _str = hacker lang
+-- str_to_upper
+~> @_str_result
+-- str_len
+~> długość: @_str_len
