@@ -1,0 +1,9 @@
+\\\ Operatory komend: zwykła, z interpolacją, izolowana
+\\ `*> komenda` uruchamia przez powłokę hsh, dostępną tylko na HackerOS
+> printf "zwykła\n"
+% x = ze zmienną
+>> printf "%s\n" @x
+-> printf "izolowana\n"
+? err
+    ~> izolacja niedostępna (brak uprawnień)
+done
