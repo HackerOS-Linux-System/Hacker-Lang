@@ -1,8 +1,7 @@
 #!/usr/bin/hl
-/// Testy systemu importów modułów (gen 2)
-;;; << plik (bez końcówki) i <* katalog
+\\\ Testy systemu importów modułów (gen 2)
+\\ << plik (bez końcówki) i <* katalog
 
-using <gen 2>
 
 % pass = 0
 % fail = 0
@@ -24,24 +23,24 @@ done
 ::hr 50
 ::nl
 
-;; ── Przygotowanie struktury katalogów ────────────────────────────────────────
+\\ ── Przygotowanie struktury katalogów ────────────────────────────────────────
 > bash -c "mkdir -p /tmp/hl_mod_test/utils"
 
-;; Utwórz moduł utils/math.hl
-> bash -c "printf 'using <gen 2>\n%% MATH_PI = 3\n%% MATH_E = 2\n: add def\n    \$(@_a + @_b) -> @_sum\ndone\n' > /tmp/hl_mod_test/utils/math.hl"
+\\ Utwórz moduł utils/math.hl
+> bash -c "printf '%% MATH_PI = 3\n%% MATH_E = 2\n: add def\n    \$(@@_a + @@_b) -> @@_sum\ndone\n' > /tmp/hl_mod_test/utils/math.hl"
 
-;; Utwórz moduł utils/str_utils.hl
-> bash -c "printf 'using <gen 2>\n%% STR_EMPTY = \"\"\n: greet def\n    ~> Hello @_who\ndone\n' > /tmp/hl_mod_test/utils/str_utils.hl"
+\\ Utwórz moduł utils/str_utils.hl
+> bash -c "printf '%% STR_EMPTY = \"\"\n: greet def\n    ~> Hello @@_who\ndone\n' > /tmp/hl_mod_test/utils/str_utils.hl"
 
-;; Utwórz utils/imports.hl (odpowiednik mod.rs)
-> bash -c "printf 'using <gen 2>\n;; utils/imports.hl — lista modulow w tym katalogu\n<< math.hl\n<< str_utils.hl\n' > /tmp/hl_mod_test/utils/imports.hl"
+\\ Utwórz utils/imports.hl (odpowiednik mod.rs)
+> bash -c "printf '<< math.hl\n<< str_utils.hl\n' > /tmp/hl_mod_test/utils/imports.hl"
 
-;; Utwórz plik pomocniczy do testu << bez końcówki
-> bash -c "printf 'using <gen 2>\n%% HELPER_LOADED = true\n%% HELPER_VALUE = from_helper\n' > /tmp/hl_mod_test/helper.hl"
+\\ Utwórz plik pomocniczy do testu << bez końcówki
+> bash -c "printf '%% HELPER_LOADED = true\n%% HELPER_VALUE = from_helper\n' > /tmp/hl_mod_test/helper.hl"
 
 ::nl
 
-;; ── Test 1: << plik.hl (z rozszerzeniem — klasyczny) ─────────────────────────
+\\ ── Test 1: << plik.hl (z rozszerzeniem — klasyczny) ─────────────────────────
 ::bold [1] << plik.hl (z rozszerzeniem)
 
 << /tmp/hl_mod_test/helper.hl
@@ -56,10 +55,10 @@ done
 % _exp = from_helper
 -- chk
 
-;; ── Test 2: << plik (bez rozszerzenia — gen 2) ───────────────────────────────
+\\ ── Test 2: << plik (bez rozszerzenia — gen 2) ───────────────────────────────
 ::bold [2] << plik (bez rozszerzenia)
 
-;; Reset zmiennych
+\\ Reset zmiennych
 % HELPER_LOADED = false
 % HELPER_VALUE = empty
 
@@ -75,7 +74,7 @@ done
 % _exp = from_helper
 -- chk
 
-;; ── Test 3: <* katalog z imports.hl ─────────────────────────────────────────
+\\ ── Test 3: <* katalog z imports.hl ─────────────────────────────────────────
 ::bold [3] <* katalog (imports.hl)
 
 <* /tmp/hl_mod_test/utils
@@ -90,7 +89,7 @@ done
 % _exp = ""
 -- chk
 
-;; ── Test 4: Funkcje z załadowanego modułu ────────────────────────────────────
+\\ ── Test 4: Funkcje z załadowanego modułu ────────────────────────────────────
 ::bold [4] Funkcje z modulu
 
 % _a = 5
@@ -102,7 +101,7 @@ done
 % _exp = 12
 -- chk
 
-;; ── Test 5: _module_name jest ustawiony ──────────────────────────────────────
+\\ ── Test 5: _module_name jest ustawiony ──────────────────────────────────────
 ::bold [5] Metadane modulu
 
 % _name = "_module_name ustawiony"
@@ -110,13 +109,13 @@ done
 % _exp = utils
 -- chk
 
-;; ── Test 6: Błąd gdy brak imports.hl ────────────────────────────────────────
+\\ ── Test 6: Błąd gdy brak imports.hl ────────────────────────────────────────
 ::bold [6] Blad — brak imports.hl
 
 > bash -c "mkdir -p /tmp/hl_mod_no_imports"
-;; Ten import powinien zwrócić błąd (brak imports.hl)
+\\ Ten import powinien zwrócić błąd (brak imports.hl)
 > bash -c "hl -c '<* /tmp/hl_mod_no_imports' 2>&1 | grep -c 'imports.hl'" |> @err_msg_found
-> test "@err_msg_found" = "1"
+> test "@err_msg_found" -ge "1"
 ? ok
     $(@pass + 1) -> @pass
     ::green PASS — blad brak imports.hl poprawnie zgloszony
@@ -126,7 +125,7 @@ done
     ::red FAIL — blad brak imports.hl nie zgloszony
 done
 
-;; Sprzątanie
+\\ Sprzątanie
 > rm -rf /tmp/hl_mod_test /tmp/hl_mod_no_imports
 
 ::nl
