@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// Testy wydajnościowe — JIT vs tree-walk interpreter
+\\\ Testy wydajnościowe — JIT vs tree-walk interpreter
 
-using <gen 2>
 
 # <main/colors>
 
@@ -10,7 +9,7 @@ using <gen 2>
 ::hr 50
 ::nl
 
-;; ── 1. Arytmetyka intensywna (pętla 1000 iteracji) ──────────────────────────
+\\ ── 1. Arytmetyka intensywna (pętla 1000 iteracji) ──────────────────────────
 ~> @COLOR_BOLD [1] Arytmetyka — 1000 iteracji@COLOR_RESET
 
 > date +%s%N |> @t_start
@@ -35,7 +34,7 @@ done
 
 ~> Czas: pomiar przez date +%s%N
 
-;; ── 2. For-in 500 elementów ─────────────────────────────────────────────────
+\\ ── 2. For-in 500 elementów ─────────────────────────────────────────────────
 ~> @COLOR_BOLD [2] For-in — generacja listy@COLOR_RESET
 
 >> seq 1 500 |> @numbers_list
@@ -53,7 +52,7 @@ done
     ::red FAIL — for-in: @for_count (oczekiwano 500)
 done
 
-;; ── 3. Wywołania funkcji 100x ─────────────────────────────────────────────────
+\\ ── 3. Wywołania funkcji 100x ─────────────────────────────────────────────────
 ~> @COLOR_BOLD [3] Wywołania funkcji — 100x@COLOR_RESET
 
 % call_count = 0
@@ -76,7 +75,7 @@ done
     ::red FAIL — wywołania: @call_count
 done
 
-;; ── 4. Interpolacja stringów ─────────────────────────────────────────────────
+\\ ── 4. Interpolacja stringów ─────────────────────────────────────────────────
 ~> @COLOR_BOLD [4] Interpolacja — 200 iteracji@COLOR_RESET
 
 % si = 0
@@ -95,7 +94,7 @@ done
     ::red FAIL — interpolacja: @si
 done
 
-;; ── 5. Switch/case 50x ───────────────────────────────────────────────────────
+\\ ── 5. Switch/case 50x ───────────────────────────────────────────────────────
 ~> @COLOR_BOLD [5] Switch — 50 iteracji@COLOR_RESET
 
 % sw_hits = 0
