@@ -1,0 +1,16 @@
+\\\ FizzBuzz
+% i: int = 0
+?~ @i < 15
+    $( @i + 1 ) -> @i
+    $( @i % 3 ) -> @t
+    $( @i % 5 ) -> @f
+    ? @t == 0 && @f == 0
+        ~> FizzBuzz
+    ?| @t == 0
+        ~> Fizz
+    ?| @f == 0
+        ~> Buzz
+    ?_
+        ~> @i
+    done
+done
