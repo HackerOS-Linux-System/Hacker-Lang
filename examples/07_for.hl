@@ -1,0 +1,9 @@
+\\\ Pętla for
+@ fruit in jabłko gruszka śliwka
+    ~> owoc: @fruit
+done
+
+% ports = [22, 80, 443]
+@ p in @ports
+    ~> port @p
+done
