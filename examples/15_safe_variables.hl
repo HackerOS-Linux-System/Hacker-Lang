@@ -1,0 +1,4 @@
+\\\ @zmienna w komendzie to zawsze jeden argument, nigdy kod powłoki
+% file = moje notatki; rm -rf x
+>> printf "[%s]\n" @file
+> bash -c 'printf "%s\n" "$1"' _ @file
