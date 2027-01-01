@@ -4,10 +4,10 @@
 
 % HK_ATTEST_LOADED = true
 % ATT_ORG = HackerOS-Linux-System
-;; Zakotwiczenie zaufania: certyfikat podpisujacy GitHub Release Attestations
-;; (O=GitHub, Inc., CN=Attester, SAN https://dotcom.releases.github.com,
-;;  wydawca Fulcio Intermediate l1, wazny 2026-06-12 .. 2027-06-12).
-;; Odcisk SHA-256: A6:9A:47:36:75:24:E2:AD:7B:91:1D:C1:94:17:8E:76:50:1B:8D:D5:42:0F:E8:33:2C:74:01:57:80:5D:33:2A
+\\ Zakotwiczenie zaufania: certyfikat podpisujacy GitHub Release Attestations
+\\ (O=GitHub, Inc., CN=Attester, SAN https://dotcom.releases.github.com,
+\\  wydawca Fulcio Intermediate l1, wazny 2026-06-12 .. 2027-06-12).
+\\ Odcisk SHA-256: A6:9A:47:36:75:24:E2:AD:7B:91:1D:C1:94:17:8E:76:50:1B:8D:D5:42:0F:E8:33:2C:74:01:57:80:5D:33:2A
 % ATT_ANCHOR_B64_1 = MIICKzCCAbCgAwIBAgIUFEsbikF1pCGydxjUbs+jmoS800MwCgYIKoZIzj0EAwMwODEVMBMGA1UEChMMR2l0SHViLCBJbmMuMR8wHQYDVQQDExZGdWxjaW8gSW50ZXJtZWRpYXRlIGwxMB4XDTI2MDYxMjAwMDAwMFoXDTI3MDYxMjAwMDAwMFowKjEVMBMGA1UEChMMR2l0SHViLCBJbmMuMREwDwYDVQQDEwhBdHRlc3RlcjBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABGUVEVNqcSQmA0J45gqVHzCQkSWaZn4DucVDFhO4Q5OWgVdOP4WF44OUvFXQm9lDfRrHMsIVHEbvMfL7SHOVuVWjgaUwgaIwDgYDVR0PAQH/BAQDAgeAMBMGA1UdJQQMMAoGCCsGAQUFBwMDMAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFDrgKNmcXl2HuRedxYt9HulXf/9IMB8GA1UdIwQYMBaAFMDhuFKkS08+3no4EQbPSY6hRZszMC0GA1UdEQQmMCSGImh0dHBzOi8vZG90Y29tLnJlbGVhc2VzLmdpdGh1Yi5jb20wCgYIKoZIzj0EAwMDaQAwZgIxAJnC2khPGWJqZiEFvgyv0rktYBinUh6AkDn43wYSgUhzm8aRUa+rF25Qk1ZeoGi3IAIxAIgIBMwOkMqDQ1DVCJydaIZu1bxtvgX9Anva7kRDZrboNxsAllbdnorYRTm9mxkZaQ==
 
 : att_init def
@@ -26,13 +26,13 @@
     >> test -f /usr/share/HackerOS/Config-Files/attestation/anchors.pem && cat /usr/share/HackerOS/Config-Files/attestation/anchors.pem >> "@_att_work/anchor.pem" || true
 done
 
-;; blad -> komunikat; wynik kroku w _att_step (ok/fail)
+\\ blad -> komunikat; wynik kroku w _att_step (ok/fail)
 : att_fail def
     % _att_ok = false
     % _att_step = fail
 done
 
-;; 1. najnowsze wydanie (przekierowanie releases/latest -> releases/tag/<tag>)
+\\ 1. najnowsze wydanie (przekierowanie releases/latest -> releases/tag/<tag>)
 : att_latest def
     >> curl -sSIL --retry 2 --connect-timeout 15 --max-time 30 -o /dev/null -w '%{url_effective}' "@_att_base/@ATT_ORG/@_att_repo/releases/latest" | sed -n 's|.*/releases/tag/||p' |> @_att_tag
 done
@@ -41,7 +41,7 @@ done
     >> printf '%s' '@_att_tag' | grep -Eq '^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$' && echo ok || echo bad |> @_att_tagok
 done
 
-;; kandydat: pobierz paczke z _att_link i sprawdz typ + roszczenia
+\\ kandydat: pobierz paczke z _att_link i sprawdz typ + roszczenia
 : att_try_link def
     % _att_url = @_att_base@_att_link
     >> curl -fsSL --retry 2 --connect-timeout 15 --max-time 40 -o "@_att_work/cand.json" "@_att_url" && echo ok || echo fail |> @_att_dl
@@ -65,7 +65,7 @@ done
     done
 done
 
-;; 2. znajdz poswiadczenie wydania na stronie wydania
+\\ 2. znajdz poswiadczenie wydania na stronie wydania
 : att_fetch def
     % _att_found = false
     % _att_commit =
@@ -73,7 +73,7 @@ done
     @ l in @_att_links
         ? switch @_att_found
         | true
-            ;; juz mamy
+            \\ juz mamy
         | *
             % _att_link = @l
             -- att_try_link
@@ -81,13 +81,13 @@ done
     done
 done
 
-;; 3. commit z poswiadczenia == commit tagu w gitcie
+\\ 3. commit z poswiadczenia == commit tagu w gitcie
 : att_git def
     >> git ls-remote --tags "@_att_gitbase/@ATT_ORG/@_att_repo.git" "refs/tags/@_att_tag" "refs/tags/@_att_tag^{}" 2>/dev/null | awk '{print $2" "$1}' | sort | tail -n1 | cut -d' ' -f2 |> @_att_gitsha
     >> test "@_att_gitsha" = "@_att_commit" && echo ok || echo bad |> @_att_gitok
 done
 
-;; 4a. podpis DSSE (ECDSA) kluczem z certyfikatu zawartego w paczce
+\\ 4a. podpis DSSE (ECDSA) kluczem z certyfikatu zawartego w paczce
 : att_dsse def
     >> cat "@_att_work/bundle.json" | tr -d '\n' > "@_att_work/flat.json"
     >> sed -n 's/.*\x22payloadType\x22[[:space:]]*:[[:space:]]*\x22\([^\x22]*\)\x22.*/\1/p' "@_att_work/flat.json" |> @_att_dtype
@@ -103,13 +103,13 @@ done
     done
 done
 
-;; 4b. certyfikat zakotwiczony w zaufanym certyfikacie GitHuba + tozsamosc (SAN)
+\\ 4b. certyfikat zakotwiczony w zaufanym certyfikacie GitHuba + tozsamosc (SAN)
 : att_chain def
     >> openssl verify -no_check_time -partial_chain -CAfile "@_att_work/anchor.pem" "@_att_work/leaf.pem" > /dev/null 2>&1 && echo ok || echo bad |> @_att_chainok
     >> openssl x509 -in "@_att_work/leaf.pem" -noout -ext subjectAltName 2>/dev/null | grep -qF 'URI:https://dotcom.releases.github.com' && echo ok || echo bad |> @_att_sanok
 done
 
-;; wspolny wynik: _att_ok + _att_msg + _att_pass wg polityki
+\\ wspolny wynik: _att_ok + _att_msg + _att_pass wg polityki
 : att_resolve def
     -- att_init
     % _att_ok = false
