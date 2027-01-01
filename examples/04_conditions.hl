@@ -1,0 +1,18 @@
+\\\ if / elif / else
+% port: int = 80
+? @port == 22
+    ~> ssh
+?| @port == 80
+    ~> http
+?_
+    ~> inny port
+done
+
+? @port > 10 && @port < 100
+    ~> dwucyfrowy
+done
+
+% user = root
+? @user != guest
+    ~> to nie gość
+done
