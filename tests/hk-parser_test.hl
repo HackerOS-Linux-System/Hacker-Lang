@@ -1,4 +1,3 @@
-using <gen 2>
 # <main/hk-parser>
 
 % FAILS = 0
@@ -6,7 +5,7 @@ using <gen 2>
 >> printf '! komentarz\n[tools]\n-> "HackerOS Store" => v0.7\n-> hacker => v2.4.2\n-> H# => v0.9\n-> lista => [\n[1,2],\n"x"\n]\n-> mapa\n--> pod => ukryte\n-> po_mapie => 1\n\n[meta]\n-> name => "Moj Pakiet"\r\n-> hacker => inna_sekcja\n' > /tmp/hk-parser-fixture.hk
 
 : expect def
-    ;; porownuje _hk_result z EXPECTED
+    \\ porownuje _hk_result z EXPECTED
     >> test "@_hk_result" = "@EXPECTED" && echo ok || echo fail |> @_E
     ? switch @_E
     | ok
