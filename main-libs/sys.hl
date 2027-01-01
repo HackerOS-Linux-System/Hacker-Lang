@@ -13,25 +13,25 @@
 > id -un || true |> @SYS_USER
 % SYS_HACKEROS_VER = 2
 
-;; Sprawdz czy root
+\\ Sprawdz czy root
 : sys_is_root def
     > test "@SYS_UID" = "0"
 done
 
-;; Pobierz wersje pakietu
+\\ Pobierz wersje pakietu
 : sys_pkg_version def
-    ;; % _sys_pkg = curl && -- sys_pkg_version → @_sys_pkg_ver
+    \\ % _sys_pkg = curl && -- sys_pkg_version → @_sys_pkg_ver
     >> @_sys_pkg --version 2>/dev/null | head -1 |> @_sys_pkg_ver
 done
 
-;; Restart uslugi (wymaga sudo)
+\\ Restart uslugi (wymaga sudo)
 : sys_restart def
-    ;; % _sys_service = nginx && -- sys_restart
+    \\ % _sys_service = nginx && -- sys_restart
     ^>> systemctl restart @_sys_service
 done
 
-;; Status uslugi
+\\ Status uslugi
 : sys_status def
-    ;; % _sys_service = nginx && -- sys_status
+    \\ % _sys_service = nginx && -- sys_status
     >> systemctl is-active @_sys_service |> @_sys_service_status
 done
