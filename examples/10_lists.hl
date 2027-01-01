@@ -1,0 +1,16 @@
+\\\ Listy
+% files = [a.txt, "b c.txt"]
+% files += d.txt
+~> razem: @files
+@ f in @files
+    ~> plik: <@f>
+done
+
+\\ jedna linia wyniku = jeden element
+> printf "jeden\ndwa\n" |> @lines[]
+@ line in @lines
+    ~> linia: @line
+done
+
+% flags = [-l, -d]
+> ls @flags /tmp
