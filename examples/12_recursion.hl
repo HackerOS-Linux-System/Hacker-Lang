@@ -1,0 +1,13 @@
+\\\ Rekurencja: silnia
+: fact n def
+    ? @n <= 1
+        <- 1
+    done
+    $( @n - 1 ) -> @m
+    -- fact @m |> @sub
+    $( @n * @sub ) -> @r
+    <- @r
+done
+
+-- fact 6 |> @result
+~> 6! = @result
