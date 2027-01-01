@@ -1,0 +1,11 @@
+\\\ /> uruchamia wbudowane coreutils (bez /bin/*)
+> mktemp -d |> @tmp
+defer
+    /> rm -rf @tmp
+done
+/> mkdir -p @tmp/a/b
+/> touch @tmp/a/b/plik
+/> find @tmp -name plik
+/> seq 1 5
+/> basename /usr/bin/hl
+/> date +%Y-%m-%d
