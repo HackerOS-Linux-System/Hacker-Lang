@@ -1,0 +1,7 @@
+\\\ Biblioteka main/progress-bar
+# <main/progress-bar>
+% _pb_pct = 40
+-- pb_draw
+% _pb_pct = 100
+-- pb_draw
+-- pb_done
