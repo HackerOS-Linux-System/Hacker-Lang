@@ -3,16 +3,16 @@
 % STR_SPACE   = " "
 % STR_EMPTY   = ""
 
-;; Kolory ANSI (alias do main/colors)
+\\ Kolory ANSI (alias do main/colors)
 % STR_RED     = \033[31m
 % STR_GREEN   = \033[32m
 % STR_YELLOW  = \033[33m
 % STR_RESET   = \033[0m
 % STR_BOLD    = \033[1m
 
-;; Konwersja
+\\ Konwersja
 : str_to_upper def
-    ;; % _str = wartosc && -- str_to_upper → @_str_result
+    \\ % _str = wartosc && -- str_to_upper → @_str_result
     >> printf '%s' @_str | tr '[:lower:]' '[:upper:]' |> @_str_result
 done
 
@@ -29,12 +29,12 @@ done
 done
 
 : str_replace def
-    ;; % _str = tekst && % _str_from = stary && % _str_to = nowy && -- str_replace
+    \\ % _str = tekst && % _str_from = stary && % _str_to = nowy && -- str_replace
     >> bash -c 'printf "%s" "${1//"$2"/"$3"}"' _ @_str @_str_from @_str_to |> @_str_result
 done
 
 : str_contains def
-    ;; % _str = tekst && % _str_sub = szukaj && -- str_contains → exit 0/1
+    \\ % _str = tekst && % _str_sub = szukaj && -- str_contains → exit 0/1
     >> printf '%s' @_str | grep -qF -- @_str_sub
 done
 
@@ -47,11 +47,11 @@ done
 done
 
 : str_split def
-    ;; % _str = a:b:c && % _str_sep = : && -- str_split (wypisuje linie)
+    \\ % _str = a:b:c && % _str_sep = : && -- str_split (wypisuje linie)
     >> printf '%s\n' @_str | tr -- @_str_sep '\n'
 done
 
 : str_join def
-    ;; Uzyj bash array lub prostego rozwiazania
+    \\ Uzyj bash array lub prostego rozwiazania
     >> bash -c 's=$(printf "%s" "$1" | tr "\n" "$2"); printf "%s" "${s%"$2"}"' _ @_str @_str_sep
 done
