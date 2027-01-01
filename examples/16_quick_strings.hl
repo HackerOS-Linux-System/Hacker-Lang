@@ -1,0 +1,15 @@
+\\\ Quick-funkcje na tekstach
+::upper hacker lang
+::lower HACKER LANG
+::len hacker
+::trim    przycięty
+::rev abc
+::repeat ab 3
+::replace hacker-lang - _
+::split a:b:c :
+::contains hacker ack
+? ok
+    ~> zawiera
+done
+:: upper wynik |> @u
+~> do zmiennej: @u
