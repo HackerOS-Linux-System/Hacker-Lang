@@ -1,0 +1,4 @@
+\\\ Zewnętrzny runtime: shell (są też python, java, elf, so)
+_> examples/lib/external.sh [shell] def
+done
+~> kod wyjścia: @_extern_exit
