@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// Testy zarządzania cache .bc
+\\\ Testy zarządzania cache .bc
 
-using <gen 2>
 
 # <main/colors>
 
@@ -23,7 +22,7 @@ done
 ::hr 50
 ::nl
 
-;; ── Test 1: Katalog cache istnieje po pierwszym uruchomieniu ─────────────────
+\\ ── Test 1: Katalog cache istnieje po pierwszym uruchomieniu ─────────────────
 ~> @COLOR_BOLD [1] Katalog cache@COLOR_RESET
 
 >> bash -c "mkdir -p ~/.hackeros/hacker-lang/cache && echo ok" |> @mkdir_result
@@ -37,7 +36,7 @@ done
     -- nok
 done
 
-;; ── Test 2: hl cache-info nie crashuje ──────────────────────────────────────
+\\ ── Test 2: hl cache-info nie crashuje ──────────────────────────────────────
 ~> @COLOR_BOLD [2] hl cache-info@COLOR_RESET
 
 > hl cache-info > /dev/null 2>&1
@@ -50,7 +49,7 @@ done
     -- nok
 done
 
-;; ── Test 3: hl clean nie crashuje ───────────────────────────────────────────
+\\ ── Test 3: hl clean nie crashuje ───────────────────────────────────────────
 ~> @COLOR_BOLD [3] hl clean@COLOR_RESET
 
 > hl clean > /dev/null 2>&1
@@ -63,10 +62,10 @@ done
     -- ok
 done
 
-;; ── Test 4: Kompilacja tworzy plik .bc ──────────────────────────────────────
+\\ ── Test 4: Kompilacja tworzy plik .bc ──────────────────────────────────────
 ~> @COLOR_BOLD [4] Kompilacja → .bc@COLOR_RESET
 
->> bash -c "printf 'using <gen 2>\n~> test\n' > /tmp/_cache_test.hl"
+>> bash -c "printf '~> test\n' > /tmp/_cache_test.hl"
 > hl compile /tmp/_cache_test.hl > /dev/null 2>&1
 ? ok
     ::exists /tmp/_cache_test.bc
@@ -84,7 +83,7 @@ done
     -- nok
 done
 
-;; ── Test 5: .bc ma shebang ───────────────────────────────────────────────────
+\\ ── Test 5: .bc ma shebang ───────────────────────────────────────────────────
 ~> @COLOR_BOLD [5] Shebang w .bc@COLOR_RESET
 
 ::exists /tmp/_cache_test.bc
@@ -105,10 +104,10 @@ done
     -- ok
 done
 
-;; ── Test 6: Limit 30 plików — auto-cleanup ──────────────────────────────────
+\\ ── Test 6: Limit 30 plików — auto-cleanup ──────────────────────────────────
 ~> @COLOR_BOLD [6] Auto-cleanup przy 30 plikach@COLOR_RESET
 
-;; Utwórz 31 fikcyjnych .bc (tylko puste pliki do testu licznika)
+\\ Utwórz 31 fikcyjnych .bc (tylko puste pliki do testu licznika)
 >> bash -c "
     mkdir -p ~/.hackeros/hacker-lang/cache
     for i in \$(seq 1 31); do
@@ -120,14 +119,14 @@ done
 
 ~> Pliki przed cleanup: @pre_count
 
-;; Uruchom dowolny skrypt .hl — powinien wywołać cleanup
->> bash -c "printf 'using <gen 2>\n~> x\n' > /tmp/_trigger.hl"
+\\ Uruchom dowolny skrypt .hl — powinien wywołać cleanup
+>> bash -c "printf '~> x\n' > /tmp/_trigger.hl"
 > hl run /tmp/_trigger.hl > /dev/null 2>&1
 
 >> bash -c "ls ~/.hackeros/hacker-lang/cache/*.bc 2>/dev/null | wc -l" |> @post_count
 ~> Pliki po cleanup: @post_count
 
-;; Po cleanup powinno być ≤ 30
+\\ Po cleanup powinno być ≤ 30
 >> bash -c "test @post_count -le 30 && echo ok || echo fail" |> @cleanup_result
 > test "@cleanup_result" = "ok"
 ? ok
@@ -139,7 +138,7 @@ done
     -- nok
 done
 
-;; Sprzątanie
+\\ Sprzątanie
 > rm -f /tmp/_cache_test.hl /tmp/_cache_test.bc /tmp/_trigger.hl
 > hl clean > /dev/null 2>&1
 
