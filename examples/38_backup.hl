@@ -1,0 +1,13 @@
+\\\ Praktyczny backup katalogu do tar.gz (demo na danych tymczasowych)
+// tar
+> mktemp -d |> @work
+defer
+    > rm -rf @work
+done
+> mkdir -p @work/src
+> touch @work/src/a @work/src/b
+> tar -czf @work/backup.tar.gz -C @work src
+> tar -tzf @work/backup.tar.gz |> @entries[]
+@ e in @entries
+    ~> w archiwum: @e
+done
