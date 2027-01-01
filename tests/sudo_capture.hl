@@ -1,4 +1,3 @@
-using <gen 2>
 % FAILS = 0
 
 : check def
