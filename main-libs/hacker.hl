@@ -1,11 +1,11 @@
 % HACKER_PARSER_LOADED  = true
 % HACKER_PARSER_VERSION = 1.0
 
-;; ── Wykrywanie wersji pliku .hacker ──────────────────────────────────────────
+\\ ── Wykrywanie wersji pliku .hacker ──────────────────────────────────────────
 
 : hacker_detect_version def
-    ;; Uzycie: % _hacker_file = plik.hacker, -- hacker_detect_version
-    ;; Ustawia %_hacker_version = 1|2|3
+    \\ Uzycie: % _hacker_file = plik.hacker, -- hacker_detect_version
+    \\ Ustawia %_hacker_version = 1|2|3
 
     ::exists @_hacker_file
     ? err
@@ -13,7 +13,7 @@
         > exit 1
     done
 
-    ;; od najogólniejszego: v1, potem v2 (sekcje z :), potem v3 (nagłówek =)
+    \\ od najogólniejszego: v1, potem v2 (sekcje z :), potem v3 (nagłówek =)
     % _hacker_version = 1
     >> grep -q ":$" @_hacker_file
     ? ok
@@ -29,27 +29,27 @@
     done
 done
 
-;; ── Parser v1 ─────────────────────────────────────────────────────────────────
+\\ ── Parser v1 ─────────────────────────────────────────────────────────────────
 
 : hacker_parse_v1 def
-    ;; Odczytaj zawartosc miedzy [ ]
+    \\ Odczytaj zawartosc miedzy [ ]
     >> sed -n 's/^[[:space:]]*\[//;s/\][[:space:]]*$//;p' @_hacker_file | head -1
 done
 
-;; ── Parser v2 ─────────────────────────────────────────────────────────────────
+\\ ── Parser v2 ─────────────────────────────────────────────────────────────────
 
 : hacker_parse_v2_header def
-    ;; Odczytaj naglowek (linie przed pierwsza sekcja :)
+    \\ Odczytaj naglowek (linie przed pierwsza sekcja :)
     >> awk '/^[[:space:]]*[a-zA-Z].*:$/{exit} {print}' @_hacker_file | grep -v '^\[' | grep -v '^\]' | grep -v '^[[:space:]]*$' | head -1
 done
 
 : hacker_parse_v2_section def
-    ;; Uzycie: % _hacker_section = jadro, -- hacker_parse_v2_section
-    ;; Wyswietla wartosci dla sekcji
+    \\ Uzycie: % _hacker_section = jadro, -- hacker_parse_v2_section
+    \\ Wyswietla wartosci dla sekcji
     >> awk "/^[[:space:]]*@_hacker_section:/{found=1; next} found && /^[[:space:]]*= /{sub(/^[[:space:]]*= /, \"\"); print} found && /^[[:space:]]*[a-zA-Z].*:$/{exit}" @_hacker_file
 done
 
-;; ── Parser v3 ─────────────────────────────────────────────────────────────────
+\\ ── Parser v3 ─────────────────────────────────────────────────────────────────
 
 : hacker_parse_v3_header def
     >> grep "^[[:space:]]*= " @_hacker_file | head -1 | sed 's/^[[:space:]]*= //'
@@ -67,10 +67,10 @@ done
     >> grep "^[[:space:]]*--> " @_hacker_file | head -1 | sed 's/^[[:space:]]*--> //'
 done
 
-;; ── Glowna funkcja parsowania ─────────────────────────────────────────────────
+\\ ── Glowna funkcja parsowania ─────────────────────────────────────────────────
 
 : hacker_parse def
-    ;; Uzycie: % _hacker_file = plik.hacker, -- hacker_parse
+    \\ Uzycie: % _hacker_file = plik.hacker, -- hacker_parse
     -- hacker_detect_version
 
     ? @_hacker_version == 3
