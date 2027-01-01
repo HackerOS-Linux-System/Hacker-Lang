@@ -1,0 +1,13 @@
+\\\ defer: sprzątanie także po błędzie; ostatni idzie pierwszy
+> mktemp |> @tmp
+defer
+    > rm -f @tmp
+    ~> usunięto plik tymczasowy
+done
+defer
+    ~> to wypisze się jako pierwsze
+done
+> test -f @tmp
+? ok
+    ~> plik gotowy
+done
