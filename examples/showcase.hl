@@ -1,1 +1,68 @@
+#!/usr/bin/env hl
+\\\ Showcase Hacker Lang 1.0: przegląd języka w jednym pliku
+\\
+Uruchomienie:  hl run examples/showcase.hl
+Pojedyncze tematy: pozostałe pliki w examples/
+\\
+// sh
 
+::hr 40
+::bold Hacker Lang 1.0
+::hr 40
+
+\\ zmienne i arytmetyka
+% name: str = HackerOS
+% base: int = 6
+$( @base * 7 ) -> @answer
+~> Witaj, @name! Odpowiedź: @answer
+
+\\ komendy i przechwytywanie wyniku
+> uname -r |> @kernel
+~> jądro: @kernel
+
+\\ listy i pętle
+% tools = [sh, ls, nie-ma-mnie]
+@ tool in @tools
+    > sh -c 'command -v "$1" >/dev/null' _ @tool
+    ? ok
+        ::green jest: @tool
+    done
+    ? err
+        ::red brak: @tool
+    done
+done
+
+\\ funkcje i warunki
+: classify n def
+    ? @n > 40
+        <- duża
+    ?_
+        <- mała
+    done
+done
+-- classify @answer |> @kind
+~> liczba jest @kind
+
+\\ switch
+? switch @kind
+| duża
+    ~> wybrano gałąź "duża"
+| *
+    ~> domyślna
+done
+
+\\ quick-funkcje
+:: upper koniec pokazu |> @bye
+
+\\ goroutine i kanał
+:** channel
+:* worker def
+    *-- channel @bye
+done
+*-- channel |> @msg
+
+\\ sprzątanie
+defer
+    ~> defer: do zobaczenia
+done
+~> @msg
