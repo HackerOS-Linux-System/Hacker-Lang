@@ -1,0 +1,3 @@
+\\\ _N powtarza jedną instrukcję
+_3 ~> powtórzenie
+_2 > date +%H:%M:%S
