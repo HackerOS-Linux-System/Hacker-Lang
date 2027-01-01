@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// extern_system.hl — testy systemu extern (shell/python/java/elf/so)
+\\\ extern_system.hl — testy systemu extern (shell/python/java/elf/so)
 
-using <gen 2>
 
 # <main/colors>
 
@@ -12,10 +11,10 @@ using <gen 2>
 ::hr 50
 ::nl
 
-;; ── Shell extern ──────────────────────────────────────────────────────────────
+\\ ── Shell extern ──────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [extern shell] Podstawowe@COLOR_RESET
 
-;; Test 1: Shell extern z echo
+\\ Test 1: Shell extern z echo
 _> echo [shell] def
     % _arg_0 = hello_from_shell
 done
@@ -25,7 +24,7 @@ done
 % _assert_exp  = 0
 -- assert_eq
 
-;; Test 2: Shell — wywołanie skryptu inline (przez /bin/sh -c)
+\\ Test 2: Shell — wywołanie skryptu inline (przez /bin/sh -c)
 _> /bin/echo [shell] def
     % _arg_0 = test_arg
 done
@@ -43,7 +42,7 @@ done
     ~> @COLOR_RED  FAIL@COLOR_RESET @_assert_name
 done
 
-;; Test 3: Shell — env variable pass-through
+\\ Test 3: Shell — env variable pass-through
 _> /bin/sh [shell] def
     % _arg_0 = -c
     % _arg_1 = exit 0
@@ -54,11 +53,11 @@ done
 % _assert_exp  = 0
 -- assert_eq
 
-;; ── Python extern ─────────────────────────────────────────────────────────────
+\\ ── Python extern ─────────────────────────────────────────────────────────────
 ::nl
 ~> @COLOR_BOLD [extern python] Testy@COLOR_RESET
 
-;; Test 4: Python — sprawdź czy python3 istnieje
+\\ Test 4: Python — sprawdź czy python3 istnieje
 ::which python3
 ? ok
     _> /dev/null [python] def
@@ -82,11 +81,11 @@ done
     -- assert_skip
 done
 
-;; ── ELF extern ────────────────────────────────────────────────────────────────
+\\ ── ELF extern ────────────────────────────────────────────────────────────────
 ::nl
 ~> @COLOR_BOLD [extern elf] Binarka systemowa@COLOR_RESET
 
-;; Test 5: ELF — /bin/true
+\\ Test 5: ELF — /bin/true
 _> /bin/true [elf] def
 done
 
@@ -95,8 +94,10 @@ done
 % _assert_exp  = 0
 -- assert_eq
 
-;; Test 6: ELF — /bin/false
+\\ Test 6: ELF — /bin/false
 _> /bin/false [elf] def
+done
+? err
 done
 
 % _assert_name = "extern elf /bin/false → exit!=0"
@@ -112,7 +113,7 @@ done
     ~> @COLOR_RED  FAIL@COLOR_RESET @_assert_name
 done
 
-;; Test 7: ELF — binarka z PATH (uname)
+\\ Test 7: ELF — binarka z PATH (uname)
 _> uname [elf] def
     % _arg_0 = -s
 done
@@ -122,11 +123,11 @@ done
 % _assert_exp  = 0
 -- assert_eq
 
-;; ── _extern_result ────────────────────────────────────────────────────────────
+\\ ── _extern_result ────────────────────────────────────────────────────────────
 ::nl
 ~> @COLOR_BOLD [extern] Zmienne wynikowe@COLOR_RESET
 
-;; Test 8: @_extern_exit istnieje po wywołaniu
+\\ Test 8: @_extern_exit istnieje po wywołaniu
 _> /bin/true [elf] def
 done
 
