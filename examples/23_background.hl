@@ -1,0 +1,3 @@
+\\\ Proces w tle
+& sleep 1
+~> PID w tle: @_bg_pid
