@@ -1,0 +1,5 @@
+\\\ Wynik komendy do zmiennej
+> uname -r |> @kernel
+> nproc |> @cores
+$( @cores * 2 ) -> @threads
+~> kernel @kernel, rdzenie @cores, wątki @threads
