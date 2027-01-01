@@ -1,0 +1,11 @@
+\\\ Zmienne i typy
+% city = Częstochowa
+% port: int = 22
+% ratio: float = 3.14
+% label: str = serwer produkcyjny
+% ready: bool = true
+~> @city @port @ratio @label @ready
+::type port
+::set extra wartość
+::get extra
+::unset extra
