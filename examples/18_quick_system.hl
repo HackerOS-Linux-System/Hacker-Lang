@@ -1,0 +1,16 @@
+\\\ Quick-funkcje systemowe i plikowe
+::env HOME
+::date
+::time
+::pid
+::which sh
+::exists /etc/passwd
+? ok
+    ~> istnieje
+done
+::isdir /tmp
+::isfile /etc/passwd
+::basename /a/b.c
+::dirname /a/b.c
+::hr 30
+::nl
