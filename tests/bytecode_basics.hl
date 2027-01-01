@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// Testy podstawowe — pipeline bytecode/JIT
+\\\ Testy podstawowe — pipeline bytecode/JIT
 
-using <gen 2>
 
 # <main/colors>
 
@@ -46,7 +45,7 @@ done
 ::hr 50
 ::nl
 
-;; ── 1. Arytmetyka kompilowana do bytecode ────────────────────────────────────
+\\ ── 1. Arytmetyka kompilowana do bytecode ────────────────────────────────────
 ~> @COLOR_BOLD [1] Arytmetyka BC@COLOR_RESET
 
 $(2 + 2) -> @r
@@ -79,7 +78,7 @@ $(17 % 5) -> @r
 % _assert_exp = 2
 -- assert_eq
 
-;; ── 2. Zmienne w bytecode ────────────────────────────────────────────────────
+\\ ── 2. Zmienne w bytecode ────────────────────────────────────────────────────
 ~> @COLOR_BOLD [2] Zmienne BC@COLOR_RESET
 
 % x: int = 42
@@ -100,7 +99,7 @@ $(17 % 5) -> @r
 % _assert_exp = true
 -- assert_eq
 
-;; ── 3. Pętla for-in w bytecode ───────────────────────────────────────────────
+\\ ── 3. Pętla for-in w bytecode ───────────────────────────────────────────────
 ~> @COLOR_BOLD [3] For-in BC@COLOR_RESET
 
 % count = 0
@@ -113,7 +112,7 @@ done
 % _assert_exp = 5
 -- assert_eq
 
-;; ── 4. While w bytecode ──────────────────────────────────────────────────────
+\\ ── 4. While w bytecode ──────────────────────────────────────────────────────
 ~> @COLOR_BOLD [4] While BC@COLOR_RESET
 
 % w: int = 0
@@ -126,7 +125,7 @@ done
 % _assert_exp = 5
 -- assert_eq
 
-;; ── 5. Switch w bytecode ─────────────────────────────────────────────────────
+\\ ── 5. Switch w bytecode ─────────────────────────────────────────────────────
 ~> @COLOR_BOLD [5] Switch BC@COLOR_RESET
 
 % sw = hl
@@ -143,7 +142,7 @@ done
 % _assert_exp = matched
 -- assert_eq
 
-;; ── 6. Funkcje w bytecode ────────────────────────────────────────────────────
+\\ ── 6. Funkcje w bytecode ────────────────────────────────────────────────────
 ~> @COLOR_BOLD [6] Funkcje BC@COLOR_RESET
 
 % fn_called = false
@@ -157,7 +156,7 @@ done
 % _assert_exp = true
 -- assert_eq
 
-;; ── 7. Pipe do zmiennej w bytecode ───────────────────────────────────────────
+\\ ── 7. Pipe do zmiennej w bytecode ───────────────────────────────────────────
 ~> @COLOR_BOLD [7] Pipe |> BC@COLOR_RESET
 
 > printf '%s\n' "jit-test" |> @pipe_result
@@ -166,7 +165,7 @@ done
 % _assert_exp = jit-test
 -- assert_eq
 
-;; ── 8. Quick functions w bytecode ────────────────────────────────────────────
+\\ ── 8. Quick functions w bytecode ────────────────────────────────────────────
 ~> @COLOR_BOLD [8] Quick Functions BC@COLOR_RESET
 
 % _assert_name = "BC: ::upper"
