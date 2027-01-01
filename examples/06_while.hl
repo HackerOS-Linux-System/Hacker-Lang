@@ -1,0 +1,12 @@
+\\\ Pętla while z break i continue
+% i: int = 0
+?~ @i < 10
+    $( @i + 1 ) -> @i
+    ? @i == 2
+        continue
+    done
+    ? @i == 6
+        break
+    done
+    ~> i = @i
+done
