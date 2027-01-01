@@ -1,0 +1,11 @@
+\\\ Fibonacci na czystej pętli liczbowej (dobry kandydat dla: hl run --jit)
+% a: int = 0
+% b: int = 1
+% i: int = 0
+?~ @i < 60
+    $( @a + @b ) -> @t
+    $( @b ) -> @a
+    $( @t ) -> @b
+    $( @i + 1 ) -> @i
+done
+~> F(60) = @a
