@@ -1,0 +1,14 @@
+\\\ Goroutines i kanały
+:** results
+
+:* worker_a def
+    *-- results gotowe-A
+done
+
+:* worker_b def
+    *-- results gotowe-B
+done
+
+*-- results |> @first
+*-- results |> @second
+~> odebrano: @first i @second
