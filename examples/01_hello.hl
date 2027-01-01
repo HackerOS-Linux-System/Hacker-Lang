@@ -1,0 +1,9 @@
+#!/usr/bin/env hl
+\\\ Pierwszy skrypt: wypisywanie i interpolacja
+% name = HackerOS
+~> Witaj, @name!
+~> Dosłowna małpa: @@name
+\\ quick-funkcje kolorów
+::green zielony
+::yellow żółty
+::bold pogrubiony
