@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// Testy poprawności arytmetyki JIT
+\\\ Testy poprawności arytmetyki JIT
 
-using <gen 2>
 
 # <main/colors>
 
@@ -26,7 +25,7 @@ done
 ::hr 50
 ::nl
 
-;; Podstawowa arytmetyka
+\\ Podstawowa arytmetyka
 $(1 + 1) -> @_got
 % _exp = 2
 % _name = "1+1=2"
@@ -52,7 +51,7 @@ $(10 % 3) -> @_got
 % _name = "10%3=1"
 -- chk
 
-;; Wyrażenia złożone
+\\ Wyrażenia złożone
 $(2 + 3 * 4) -> @_got
 % _exp = 14
 % _name = "2+3*4=14 (bez nawiasów)"
@@ -68,7 +67,7 @@ $(100 / 4 + 3) -> @_got
 % _name = "100/4+3=28"
 -- chk
 
-;; Z zmiennymi
+\\ Z zmiennymi
 % a: int = 10
 % b: int = 7
 
@@ -87,7 +86,7 @@ $(@a - @b) -> @_got
 % _name = "@a-@b=3"
 -- chk
 
-;; Akumulacja w pętli
+\\ Akumulacja w pętli
 % acc = 0
 % i = 1
 ?~ @i < 11
@@ -100,13 +99,13 @@ $(@acc + 0) -> @_got
 % _name = "suma 1..10 = 55"
 -- chk
 
-;; Dzielenie ze resztą
+\\ Dzielenie ze resztą
 $(2 * 2 * 2 * 2) -> @_got
 % _exp = 16
 % _name = "2^4 = 16 (przez *)"
 -- chk
 
-;; Zero edge cases
+\\ Zero edge cases
 $(0 + 0) -> @_got
 % _exp = 0
 % _name = "0+0=0"
@@ -117,10 +116,7 @@ $(42 * 0) -> @_got
 % _name = "42*0=0"
 -- chk
 
-$(7 / 0) -> @_got
-% _exp = 0
-% _name = "7/0=0 (bezpieczne dzielenie)"
--- chk
+\\ dzielenie przez zero jest w v1.0 błędem krytycznym, więc nie ma tu przypadku `7 / 0`
 
 ::nl
 ::hr 50
