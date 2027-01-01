@@ -3,17 +3,17 @@
 % JSON_LOADED = true
 
 : json_get def
-    ;; % _json_file = plik.json && % _json_key = .klucz && -- json_get → stdout
+    \\ % _json_file = plik.json && % _json_key = .klucz && -- json_get → stdout
     >> jq -r "@_json_key" @_json_file
 done
 
 : json_get_var def
-    ;; Jak json_get ale wynik do zmiennej @_json_result
+    \\ Jak json_get ale wynik do zmiennej @_json_result
     >> jq -r "@_json_key" @_json_file |> @_json_result
 done
 
 : json_set def
-    ;; % _json_file && % _json_key = .klucz && % _json_val = wartosc
+    \\ % _json_file && % _json_key = .klucz && % _json_val = wartosc
     >> t=$(mktemp) && jq --arg v @_json_val "@_json_key = \$v" @_json_file > "$t" && mv "$t" @_json_file
 done
 
@@ -48,6 +48,6 @@ done
 done
 
 : json_merge def
-    ;; % _json_file1 && % _json_file2 && % _json_out — polacz dwa pliki JSON
+    \\ % _json_file1 && % _json_file2 && % _json_out — polacz dwa pliki JSON
     >> jq -s '.[0] * .[1]' @_json_file1 @_json_file2 > @_json_out
 done
