@@ -1,19 +1,18 @@
 #!/usr/bin/hl
 
-using <gen 2>
 
 # <main/colors>
 
-;; ── Liczniki ──────────────────────────────────────────────────────────────────
+\\ ── Liczniki ──────────────────────────────────────────────────────────────────
 % _t_pass  = 0
 % _t_fail  = 0
 % _t_skip  = 0
 % _t_total = 0
 
-;; ── API testow ────────────────────────────────────────────────────────────────
+\\ ── API testow ────────────────────────────────────────────────────────────────
 
-;; assert_eq: porownaj dwie wartosci
-;; % _assert_got = <wartosc> && % _assert_exp = <oczekiwana> && % _assert_name = <opis> && -- assert_eq
+\\ assert_eq: porownaj dwie wartosci
+\\ % _assert_got = <wartosc> && % _assert_exp = <oczekiwana> && % _assert_name = <opis> && -- assert_eq
 : assert_eq def
     $(@_t_total + 1) -> @_t_total
     > test "@_assert_got" = "@_assert_exp"
@@ -29,8 +28,8 @@ using <gen 2>
     done
 done
 
-;; assert_ok: sprawdz czy ostatni exit code = 0
-;; % _assert_name = <opis> && -- assert_ok
+\\ assert_ok: sprawdz czy ostatni exit code = 0
+\\ % _assert_name = <opis> && -- assert_ok
 : assert_ok def
     $(@_t_total + 1) -> @_t_total
     > test "@_last_exit" = "0"
@@ -44,7 +43,7 @@ done
     done
 done
 
-;; assert_err: sprawdz czy ostatni exit code != 0
+\\ assert_err: sprawdz czy ostatni exit code != 0
 : assert_err def
     $(@_t_total + 1) -> @_t_total
     > test "@_last_exit" != "0"
@@ -58,13 +57,13 @@ done
     done
 done
 
-;; skip: pominij test z komunikatem
+\\ skip: pominij test z komunikatem
 : assert_skip def
     $(@_t_skip + 1) -> @_t_skip
     ~> @COLOR_YELLOW  SKIP@COLOR_RESET @_assert_name
 done
 
-;; Podsumowanie
+\\ Podsumowanie
 : test_summary def
     ::nl
     ::hr 50
@@ -83,16 +82,16 @@ done
     done
 done
 
-;; ─────────────────────────────────────────────────────────────────────────────
-;; TESTY
-;; ─────────────────────────────────────────────────────────────────────────────
+\\ ─────────────────────────────────────────────────────────────────────────────
+\\ TESTY
+\\ ─────────────────────────────────────────────────────────────────────────────
 
 ::hr 50
 ~> @COLOR_CYAN Hacker Lang — testy jednostkowe@COLOR_RESET
 ::hr 50
 ::nl
 
-;; ── 1. Zmienne ────────────────────────────────────────────────────────────────
+\\ ── 1. Zmienne ────────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [1] Zmienne@COLOR_RESET
 
 % _assert_name = "zmienna string"
@@ -119,7 +118,7 @@ done
 % _assert_exp = test_val
 -- assert_eq
 
-;; ── 2. Arytmetyka ─────────────────────────────────────────────────────────────
+\\ ── 2. Arytmetyka ─────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [2] Arytmetyka@COLOR_RESET
 
 $(2 + 2) -> @_arith_result
@@ -140,7 +139,7 @@ $(3 * 4) -> @_arith_result
 % _assert_exp = 12
 -- assert_eq
 
-;; ── 3. Quick functions ────────────────────────────────────────────────────────
+\\ ── 3. Quick functions ────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [3] Quick Functions@COLOR_RESET
 
 % _assert_name = "::upper"
@@ -183,28 +182,28 @@ done
     ~> @COLOR_RED  FAIL@COLOR_RESET ::exists /nonexistent powinno byc err
 done
 
-;; ── 4. Pipe do zmiennej ───────────────────────────────────────────────────────
+\\ ── 4. Pipe do zmiennej ───────────────────────────────────────────────────────
 ~> @COLOR_BOLD [4] Pipe do zmiennej |>@COLOR_RESET
 
 > printf '%s\n' "hackeros" |> @_pipe_result
-% _assert_name = "> echo |> @var"
+% _assert_name = "> echo |> @@var"
 % _assert_got = @_pipe_result
 % _assert_exp = hackeros
 -- assert_eq
 
 >> printf '%s\n' "gen2" |> @_pipe_result2
-% _assert_name = ">> echo |> @var"
+% _assert_name = ">> echo |> @@var"
 % _assert_got = @_pipe_result2
 % _assert_exp = gen2
 -- assert_eq
 
 >> echo "hello world" | tr ' ' '-' |> @_pipe_result3
-% _assert_name = ">> echo | tr |> @var"
+% _assert_name = ">> echo | tr |> @@var"
 % _assert_got = @_pipe_result3
 % _assert_exp = hello-world
 -- assert_eq
 
-;; ── 5. For-in ─────────────────────────────────────────────────────────────────
+\\ ── 5. For-in ─────────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [5] For-in loop@COLOR_RESET
 
 % _for_count = 0
@@ -217,7 +216,7 @@ done
 % _assert_exp = 5
 -- assert_eq
 
-;; ── 6. While ──────────────────────────────────────────────────────────────────
+\\ ── 6. While ──────────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [6] While loop@COLOR_RESET
 
 % _w = 0
@@ -230,7 +229,7 @@ done
 % _assert_exp = 5
 -- assert_eq
 
-;; ── 7. Switch ─────────────────────────────────────────────────────────────────
+\\ ── 7. Switch ─────────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [7] Switch/case@COLOR_RESET
 
 % _sw_val = hl
@@ -263,7 +262,7 @@ done
 % _assert_exp = wildcard_hit
 -- assert_eq
 
-;; ── 8. Funkcje ────────────────────────────────────────────────────────────────
+\\ ── 8. Funkcje ────────────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [8] Funkcje@COLOR_RESET
 
 % _fn_called = false
@@ -277,7 +276,7 @@ done
 % _assert_exp = true
 -- assert_eq
 
-;; ── 9. Warunkowe ? ok / ? err ────────────────────────────────────────────────
+\\ ── 9. Warunkowe ? ok / ? err ────────────────────────────────────────────────
 ~> @COLOR_BOLD [9] Warunkowe@COLOR_RESET
 
 % _cond_result = none
@@ -302,7 +301,7 @@ done
 % _assert_exp = err_branch
 -- assert_eq
 
-;; ── 10. Interpolacja stringow ─────────────────────────────────────────────────
+\\ ── 10. Interpolacja stringow ─────────────────────────────────────────────────
 ~> @COLOR_BOLD [10] Interpolacja@COLOR_RESET
 
 % _interp_a = Hello
@@ -314,5 +313,5 @@ done
 % _assert_exp = Hello World
 -- assert_eq
 
-;; ── Podsumowanie ──────────────────────────────────────────────────────────────
+\\ ── Podsumowanie ──────────────────────────────────────────────────────────────
 -- test_summary
