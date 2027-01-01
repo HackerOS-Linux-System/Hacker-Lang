@@ -1,0 +1,7 @@
+\\\ Biblioteka main/fs
+# <main/fs>
+% _fs_path = /etc/passwd
+-- fs_size
+~> rozmiar: @_fs_size
+-- fs_lines
+~> linie: @_fs_lines
