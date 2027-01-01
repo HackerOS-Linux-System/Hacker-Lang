@@ -1,0 +1,7 @@
+\\\ Argumenty: hl run examples/24_args.hl -- raz dwa (numeracja od arg0)
+~> liczba argumentów: @argc
+% i: int = 0
+?~ @i < @argc
+    ~> argument @i: @{arg@i}
+    $( @i + 1 ) -> @i
+done
