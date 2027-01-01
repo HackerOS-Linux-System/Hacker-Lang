@@ -1,0 +1,16 @@
+\\\ Status ostatniej komendy
+> test -f /etc/passwd
+? ok
+    ::green plik istnieje
+done
+? err
+    ::red brak pliku
+done
+
+\\ porażka obsłużona przez || true
+> grep nie_ma_takiego_wzorca /etc/hostname || true
+
+> false
+? err
+    ~> komenda się nie powiodła, skrypt działa dalej
+done
