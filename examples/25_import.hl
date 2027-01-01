@@ -1,0 +1,3 @@
+\\\ Import pliku; ścieżka względem katalogu roboczego: uruchamiaj z katalogu repo
+<< examples/lib/greetings.hl
+-- hello import
