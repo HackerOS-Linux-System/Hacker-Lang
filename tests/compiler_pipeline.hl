@@ -1,7 +1,6 @@
 #!/usr/bin/hl
-/// Testy pipeline kompilatora — kompilacja .hl → .bc → JIT
+\\\ Testy pipeline kompilatora — kompilacja .hl → .bc → JIT
 
-using <gen 2>
 
 # <main/colors>
 
@@ -10,13 +9,12 @@ using <gen 2>
 ::hr 50
 ::nl
 
-;; ── Test 1: Kompilacja prostego skryptu ─────────────────────────────────────
+\\ ── Test 1: Kompilacja prostego skryptu ─────────────────────────────────────
 ~> @COLOR_BOLD [1] Kompilacja hello world@COLOR_RESET
 
 % tmp_script = /tmp/_hl_test_hello.hl
 
 >> bash -c "cat > @tmp_script << 'HLEOF'
-using <gen 2>
 ~> hello from bc
 HLEOF"
 
@@ -28,7 +26,7 @@ done
     ::red FAIL — błąd kompilacji
 done
 
-;; Sprawdź czy .bc istnieje
+\\ Sprawdź czy .bc istnieje
 ::exists /tmp/_hl_test_hello.bc
 ? ok
     ::green PASS — plik .bc istnieje
@@ -37,7 +35,7 @@ done
     ::red FAIL — brak pliku .bc
 done
 
-;; ── Test 2: Uruchomienie .bc ─────────────────────────────────────────────────
+\\ ── Test 2: Uruchomienie .bc ─────────────────────────────────────────────────
 ~> @COLOR_BOLD [2] Uruchomienie .bc@COLOR_RESET
 
 > hl run /tmp/_hl_test_hello.bc |> @bc_output
@@ -51,10 +49,10 @@ done
     ::red FAIL — wyjście: [@trimmed]
 done
 
-;; ── Test 3: Cache .bc ────────────────────────────────────────────────────────
+\\ ── Test 3: Cache .bc ────────────────────────────────────────────────────────
 ~> @COLOR_BOLD [3] Cache .bc@COLOR_RESET
 
-;; Pierwsze uruchomienie — tworzy cache
+\\ Pierwsze uruchomienie — tworzy cache
 > hl run @tmp_script > /dev/null
 ? ok
     ::green PASS — pierwsze uruchomienie OK
@@ -63,7 +61,7 @@ done
     ::yellow WARN — pierwsze uruchomienie nie powiodło się
 done
 
-;; Sprawdź czy cache istnieje
+\\ Sprawdź czy cache istnieje
 > ls ~/.hackeros/hacker-lang/cache/*.bc > /dev/null 2>&1
 ? ok
     ::green PASS — pliki .bc w cache istnieją
@@ -72,7 +70,7 @@ done
     ::yellow WARN — brak plików w cache (może być OK jeśli ścieżka systemowa)
 done
 
-;; ── Test 4: Czyszczenie cache ────────────────────────────────────────────────
+\\ ── Test 4: Czyszczenie cache ────────────────────────────────────────────────
 ~> @COLOR_BOLD [4] Czyszczenie cache@COLOR_RESET
 
 > hl clean > /dev/null 2>&1
@@ -83,7 +81,7 @@ done
     ::yellow WARN — hl clean zwrócił błąd (może być OK gdy cache pusty)
 done
 
-;; ── Test 5: hl cache-info ────────────────────────────────────────────────────
+\\ ── Test 5: hl cache-info ────────────────────────────────────────────────────
 ~> @COLOR_BOLD [5] hl cache-info@COLOR_RESET
 
 > hl cache-info > /dev/null 2>&1
@@ -94,7 +92,7 @@ done
     ::red FAIL — hl cache-info błąd
 done
 
-;; ── Sprzątanie ───────────────────────────────────────────────────────────────
+\\ ── Sprzątanie ───────────────────────────────────────────────────────────────
 > rm -f /tmp/_hl_test_hello.hl /tmp/_hl_test_hello.bc
 
 ::nl
