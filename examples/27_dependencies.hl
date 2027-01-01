@@ -1,0 +1,4 @@
+\\\ Deklaracja zależności; `hl --install-deps` instaluje brakujące przez apt
+// sh
+// awk [gawk]
+> awk 'BEGIN { print 6 * 7 }'
