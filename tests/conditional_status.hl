@@ -1,4 +1,3 @@
-using <gen 2>
 % FAILS = 0
 
 : check def
@@ -12,7 +11,7 @@ using <gen 2>
     done
 done
 
-;; 1. komenda pada: ? ok pominiety, ? err MUSI sie wykonac
+\\ 1. komenda pada: ? ok pominiety, ? err MUSI sie wykonac
 % GOT = -
 > false
 ? ok
@@ -25,7 +24,7 @@ done
 % WANT = err
 -- check
 
-;; 2. komenda ok: ? ok wykonany, ? err NIE
+\\ 2. komenda ok: ? ok wykonany, ? err NIE
 % GOT = -
 > true
 ? ok
@@ -38,7 +37,7 @@ done
 % WANT = ok
 -- check
 
-;; 3. komenda pada: ? err wykonany (jego ciało konczy sie sukcesem), ? ok NIE moze sie wykonac
+\\ 3. komenda pada: ? err wykonany (jego ciało konczy sie sukcesem), ? ok NIE moze sie wykonac
 % GOT = -
 > false
 ? err
@@ -51,12 +50,14 @@ done
 % WANT = err
 -- check
 
-;; 4. komenda ok: ? ok wykonany, ale jego ciało konczy sie porazka - ? err NIE moze sie wykonac
+\\ 4. komenda ok: ? ok wykonany, ale jego ciało konczy sie porazka - ? err NIE moze sie wykonac
 % GOT = -
 > true
 ? ok
     % GOT = ok
     > false
+    ? err
+    done
 done
 ? err
     % GOT = err
