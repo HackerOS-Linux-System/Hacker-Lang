@@ -1,0 +1,8 @@
+\\\ Eksport zmiennych środowiskowych
+=> EDITOR = hedit
+=> PATH [
+| /usr/local/bin
+| /usr/bin
+| /bin
+]
+> sh -c 'printf "%s\n" "$EDITOR" "$PATH"'
