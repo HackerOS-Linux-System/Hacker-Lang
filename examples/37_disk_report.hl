@@ -1,0 +1,8 @@
+\\\ Praktyczny raport: zajętość dysku
+> sh -c "df -P / | awk 'NR==2 {gsub(/%/,\"\",\$5); print \$5}'" |> @used
+~> zajęte: @used%
+? @used > 90
+    ::red mało miejsca!
+?_
+    ::green miejsca wystarczy
+done
