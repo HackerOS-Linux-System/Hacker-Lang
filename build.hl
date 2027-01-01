@@ -1,15 +1,15 @@
 // h#
 // bit
 
-;; hl build.hl                    -> buduje binarkę Hacker Lang (H# + bit) + hl-docs (H# + bit)
-;; hl build.hl -- playground      -> buduje WYŁĄCZNIE source-code/playground do WASM
-;;                                   wynik: source-code/playground/build/hl-playground.{js,wasm}
-;;
-;; Wymaga: h# (kompilator) i bit (menedżer pakietów). Dla `-- playground` bit sam pobiera
-;; emsdk do cache/env/emsdk (nie dotyka .bashrc).
-;;
-;; UWAGA: @arg0 to zmienna Env ustawiana przez `hl` — "--" jest WYMAGANE przed argumentami
-;; skryptu (`hl build.hl -- playground`), inaczej `playground` zostanie sparsowane jako opcja hl.
+\\ hl build.hl                    -> buduje binarkę Hacker Lang (H# + bit) + hl-docs (H# + bit)
+\\ hl build.hl -- playground      -> buduje WYŁĄCZNIE source-code/playground do WASM
+\\                                   wynik: source-code/playground/build/hl-playground.{js,wasm}
+\\
+\\ Wymaga: h# (kompilator) i bit (menedżer pakietów). Dla `-- playground` bit sam pobiera
+\\ emsdk do cache/env/emsdk (nie dotyka .bashrc).
+\\
+\\ UWAGA: @arg0 to zmienna Env ustawiana przez `hl` — "--" jest WYMAGANE przed argumentami
+\\ skryptu (`hl build.hl -- playground`), inaczej `playground` zostanie sparsowane jako opcja hl.
 
 ? switch @arg0
 | playground
