@@ -1,0 +1,8 @@
+\\\ Funkcja z areną pamięci: rozmiar podaje się po nazwie
+: area <4k> w h def
+    $( @w * @h ) -> @r
+    <- @r
+done
+
+-- area 6 7 |> @a
+~> pole = @a
