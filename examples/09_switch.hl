@@ -1,0 +1,10 @@
+\\\ switch / case
+> uname -s |> @os
+? switch @os
+| Linux
+    ::green Linux
+| Darwin
+    ::cyan macOS
+| *
+    ~> nieznany system: @os
+done
