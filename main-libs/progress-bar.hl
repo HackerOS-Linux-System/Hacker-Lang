@@ -2,29 +2,29 @@
 % PROGRESS_BAR_WIDTH   = 20
 % PROGRESS_BAR_LOADED  = true
 
-;; Rysuj pasek postepu
-;; Uzycie: % _pb_pct = 0..100 && -- pb_draw
-;; Format: [--->............] [30%]
+\\ Rysuj pasek postepu
+\\ Uzycie: % _pb_pct = 0..100 && -- pb_draw
+\\ Format: [--->............] [30%]
 : pb_draw def
-    ;; procent musi być liczbą (w $(( )) powłoka wykonałaby tekst)
+    \\ procent musi być liczbą (w $(( )) powłoka wykonałaby tekst)
     $( @_pb_pct + 0 ) -> @_pb_num
     >> bash -c 'PCT=$1; FILL=$(( PCT * $2 / 100 )); EMPTY=$(( $2 - FILL )); DASHES=$(( FILL > 0 ? FILL - 1 : 0 )); BAR="["; i=0; while [ $i -lt $DASHES ]; do BAR="${BAR}-"; i=$((i+1)); done; [ $FILL -gt 0 ] && BAR="${BAR}>"; i=0; while [ $i -lt $EMPTY ]; do BAR="${BAR}."; i=$((i+1)); done; BAR="${BAR}]"; printf "\r\033[36m%s\033[0m \033[33m[%d%%]\033[0m" "$BAR" "$PCT"' _ @_pb_num @PROGRESS_BAR_WIDTH
 done
 
-;; Zakonczenie paska (nowa linia)
+\\ Zakonczenie paska (nowa linia)
 : pb_done def
     ~> 
 done
 
-;; Pasek z etykieta
-;; Uzycie: % _pb_pct = 50 && % _pb_label = "Pobieranie" && -- pb_label
+\\ Pasek z etykieta
+\\ Uzycie: % _pb_pct = 50 && % _pb_label = "Pobieranie" && -- pb_label
 : pb_label def
     $( @_pb_pct + 0 ) -> @_pb_num
     >> bash -c 'PCT=$1; FILL=$(( PCT * $2 / 100 )); EMPTY=$(( $2 - FILL )); DASHES=$(( FILL > 0 ? FILL - 1 : 0 )); BAR="["; i=0; while [ $i -lt $DASHES ]; do BAR="${BAR}-"; i=$((i+1)); done; [ $FILL -gt 0 ] && BAR="${BAR}>"; i=0; while [ $i -lt $EMPTY ]; do BAR="${BAR}."; i=$((i+1)); done; BAR="${BAR}]"; printf "\r\033[36m%-15s\033[0m %s \033[33m[%d%%]\033[0m" "$3" "$BAR" "$PCT"' _ @_pb_num @PROGRESS_BAR_WIDTH @_pb_label
 done
 
-;; Animowany spinner (do zadan bez procentow)
-;; Uzycie: % _spinner_msg = "Ladowanie" && -- pb_spin_tick (wywoluj w petli)
+\\ Animowany spinner (do zadan bez procentow)
+\\ Uzycie: % _spinner_msg = "Ladowanie" && -- pb_spin_tick (wywoluj w petli)
 % _spinner_frame = 0
 
 : pb_spin_tick def
